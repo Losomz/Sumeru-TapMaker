@@ -21,4 +21,19 @@ function B:write(key,text)
  return ok==true
 end
 
+-- 存档目录（沙箱根）下的文件名；沙箱不给列目录时返回空表。
+function B:files()
+ local ok,list=pcall(fileSystem.ScanDir,fileSystem,"","*",SCAN_FILES,false)
+ if not ok or type(list)~="table" then return {} end
+ local out={}
+ for _,name in ipairs(list) do out[#out+1]=tostring(name) end
+ return out
+end
+
+-- 删掉一个文件，删不掉返回 false。
+function B:remove(name)
+ local ok,res=pcall(fileSystem.Delete,fileSystem,name)
+ return ok and res==true
+end
+
 return B

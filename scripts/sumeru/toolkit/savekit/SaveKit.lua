@@ -2,7 +2,9 @@
 -- 读档：先按结构建默认数据，再用存档里同名、同类型的字段覆盖（缺的补默认值、多的丢掉）。只有没有存档、解析不了才算新档，
 -- 任何时候都不因为版本号把旧档清掉（拾荒日记 1.0.14 把版本 9 升到 10，老玩家一更新就从头开始，见 README“版本修补”）。
 -- 版本：没上线时版本号不动，只靠补全；上线后结构变了才加一，需要时在 migrate 里写上一版到这一版的修补，读档时一步步补上来。
--- 意外（修补报错、没有版本号、存档比代码新）：退回按结构补全，原档先留底再写，留着补救的余地。
+-- 意外（修补报错、没有版本号、存档比代码新）：退回按结构补全，原因记在 info.unexpected。
+-- 存档目录只放存档本身，不另写留底文件：1.0.16 起写 <key>.v<版本>.bak 后，手机上本地存档每次打开都是空的（拾荒日记 1.0.17），
+-- 现在读档前把以前写下的 .bak 删掉，并在日志里列出存档目录，见 README“存档目录”。
 local LocalBackend=require("sumeru.toolkit.savekit.LocalBackend")
 ---@class SumeruSaveKit
 ---@field key string
@@ -14,7 +16,6 @@ local LocalBackend=require("sumeru.toolkit.savekit.LocalBackend")
 ---@field lastWritten string|false
 ---@field writeFailed boolean
 ---@field info SumeruSaveInfo 最近一次 Load 的读档情况
----@field pending {name: string, text: string}|false 第一次写档前要先留底的原档
 local Kit={};Kit.__index=Kit
 
 ---@class SumeruSaveInfo
@@ -102,7 +103,7 @@ function Kit:init(config)
  for v,fn in pairs(self.migrate) do
   assert(math.tointeger(v) and v>=1 and v<=self.version and type(fn)=="function","SaveKit: migrate 的键是 1…version 的版本号、值是函数")
  end
- self.lastWritten=false;self.writeFailed=false;self.pending=false
+ self.lastWritten=false;self.writeFailed=false
  self.info={from=nil,migrated={},newer=false}
 end
 
@@ -140,7 +141,7 @@ function Kit:Decode(text)
   info.migrated=done
   if out then raw=out else info.unexpected=err end
  end
- if info.unexpected then print("[SaveKit] 读档意外："..info.unexpected.."，按结构补全，原档写档前留底") end
+ if info.unexpected then print("[SaveKit] 读档意外："..info.unexpected.."，按结构补全") end
  return merge(self.schema,raw),false,info
 end
 
@@ -153,36 +154,43 @@ function Kit:Encode(data)
  return nil
 end
 
--- 读出完整结构交给 done(data,isNew,info)；本地后端同步回调。
--- 版本和代码不同或出了意外，记下原档，第一次写档前先另存一份（<key>.v<版本>.bak；意外的再带时间，不会被后面的盖掉）。
+-- 存档目录：列出有哪些文件（日志里看得出存档在不在），删掉以前写下的 <key>.*.bak。后端不会列目录时跳过。
+function Kit:Tidy()
+ local b=self.backend
+ if not (b.files and b.remove) then return end
+ local prefix=self.key.."."
+ local names,seen={},{}
+ for _,name in ipairs(b:files()) do
+  seen[name]=true
+  if name:sub(1,#prefix)==prefix and name:sub(-4)==".bak" then
+   name=name..(b:remove(name) and "（删了）" or "（删不掉）")
+  end
+  names[#names+1]=name
+ end
+ -- 沙箱列不出目录时，以前写过的留底名也挨个删一遍（.v<版本>.bak、云存档换档前的 .before-cloud.bak）
+ local known={prefix.."before-cloud.bak"}
+ for v=1,self.version do known[#known+1]=prefix.."v"..v..".bak" end
+ for _,name in ipairs(known) do
+  if not seen[name] and b:remove(name) then names[#names+1]=name.."（删了）" end
+ end
+ print("[SaveKit] 存档目录："..(#names>0 and table.concat(names,"、") or "空"))
+end
+
+-- 读出完整结构交给 done(data,isNew,info)；本地后端同步回调。读之前先整理存档目录（Tidy）。
 function Kit:Load(done)
+ self:Tidy()
  self.backend:read(self.key,function(text)
   local data,isNew,info=self:Decode(text)
-  self.info=info;self.pending=false
-  if not isNew and (info.unexpected or info.from~=self.version) then
-   local tag="v"..tostring(info.from or "x")
-   if info.unexpected then tag=tag.."."..os.time() end
-   self.pending={name=self.key.."."..tag..".bak",text=text}
-  end
+  self.info=info
+  print(string.format("[SaveKit] 读档 %s：%s",self.key,type(text)=="string" and (#text.." 字节") or "没有存档"))
   done(data,isNew,info)
  end)
 end
 
 -- 按结构投影后写出并带上版本号：业务对象上的运行字段不会进存档；内容与上次相同时不重复写，失败只打印一次日志，下一次继续尝试。
--- 有待留底的原档时先写留底，留底写不出去就不覆盖原档。
 function Kit:Save(data)
  local text=self:Encode(data)
  if text and text==self.lastWritten then return true end
- if text and self.pending then
-  local p=self.pending
-  local kept=select(2,pcall(self.backend.write,self.backend,p.name,p.text))==true
-  if not kept then
-   if not self.writeFailed then print("[SaveKit] 原档留底失败，先不覆盖存档："..p.name) end
-   self.writeFailed=true;self.lastWritten=false;return false
-  end
-  print("[SaveKit] 原档留底："..p.name)
-  self.pending=false
- end
  local written=text~=nil and select(2,pcall(self.backend.write,self.backend,self.key,text))==true
  if not written then
   if not self.writeFailed then print("[SaveKit] 存档写入失败："..self.key) end
