@@ -1,4 +1,6 @@
 -- 单一 UI 根容器，独立 MainShell / GameShell / OverlayPanel 生命周期。
+-- 页面、弹窗、小弹窗都是面板：没写 visible 的放在一个面板栈里（Open / Close / Top / Stack，见下面“面板栈”），
+-- 写了 visible 的是常驻面板（HUD、引导、Toast）。
 -- 业务约定：Attach(app,metrics) 的 app 可带 dirty 标记（为真时下一帧刷新全部可见页面）；
 -- metrics(app) 返回 {w,h,vw,vh,map,capsule,background}；画面框为整屏高、水平居中的 w 宽一列，不处理安全区，
 -- 需要让开刘海、摄像头或手势条的面板自行用 SafeArea 处理。
@@ -18,6 +20,12 @@ local SliceSeams=require("sumeru.toolkit.uikit.SliceSeams")
 ---@field toast SumeruToastConfig|false|nil 内置提示的皮肤与样式覆盖；false 关闭内置提示
 ---@field sliceSeams boolean|nil 九宫格接缝修正（默认开，false 不装）：切片绘制时局部关几何抗锯齿，见 SliceSeams
 
+---@class SumeruPanelStackEntry
+---@field key string
+---@field props table
+---@field seq integer
+---@field layer integer
+
 ---@class SumeruUIKit
 ---@field active_ SumeruPanelInstance[]
 ---@field arch SumeruArchitecture?
@@ -25,6 +33,9 @@ local SliceSeams=require("sumeru.toolkit.uikit.SliceSeams")
 ---@field order_ SumeruPanelDefinition[]
 ---@field config_ SumeruUIKitConfig
 ---@field registry_ SumeruPanelRegistry
+---@field stack_ SumeruPanelStackEntry[] 面板栈，从底到顶就是画面顺序
+---@field seq_ integer
+---@field openRevision_ table<string,integer>
 local Kit={}
 Kit.Layers={Scene=0,HUD=10,Badge=15,PhasePage=20,Guide=30,Page=40,Popup=50,Toast=60}
 -- 默认配置：始终使用 main 宿主、所有面板均允许、面板位于 ui/panels；Destroy 不清除配置。
@@ -34,10 +45,10 @@ local function copy(source,target) for k,v in pairs(source or {}) do target[k]=v
 -- 初始化宿主状态；不影响业务模拟和存档。
 local function reset()
  Kit.registry_=Registry.new(Kit.config_.panelRoot);Kit.panels_={};Kit.order_={};Kit.active_={};Kit.shells_={}
- Kit.pageKey_=false;Kit.overlayKey_=false;Kit.pageProps_={};Kit.openRevision_={};Kit.popups_={}
+ Kit.stack_={};Kit.seq_=0;Kit.openRevision_={}
  Kit.structureDirty_=true;Kit.dataDirty_=true;Kit.metricsKey_=nil;Kit.app_=nil
  Kit.noticeList_={};Kit.noticeSeq_=0;Kit.noticeRevision_=0
- Kit.root_=nil;Kit.frame_=nil;Kit.host_=nil;Kit.phaseResolver_=nil;Kit.metrics_=nil
+ Kit.root_=nil;Kit.frame_=nil;Kit.host_=nil;Kit.metrics_=nil
 end
 -- 注入业务配置：host(app) 返回宿主 Shell 名，allows(def,app) 判断面板是否允许出现，
 -- panelRoot 为面板约定根路径，componentRoot 为未登记组件的查找根路径，shellComponents 为各 Shell 预加载组件，
@@ -96,80 +107,130 @@ function Kit:RegisterPanel(key,definition)
  table.sort(self.order_,function(a,b) if a.layer==b.layer then return a.index<b.index end;return a.layer<b.layer end)
  self:MarkStructureDirty()
 end
--- 设置阶段页面解析器。
-function Kit:SetPhaseResolver(fn) self.phaseResolver_=fn;self:MarkStructureDirty() end
--- 打开独立页面；keepMounted 页面只切换可见状态，不销毁旧 JSON 树。
-function Kit:OpenPage(key,props)
+-- ---------------------------------------------------------------------------
+-- 面板栈：页面、弹窗、小弹窗都是面板，没写 visible 的都由这一份有序列表管理，从底到顶就是画面顺序。
+--   打开：压到自己那一层的最上面；默认不关别的、底下的照样显示和刷新（被上面 modal 的根挡住点击）。
+--         opts.close 决定先关谁："top" 换掉最上面那个、"all" 关全部、"layer" 关同层的、
+--         {keys} / key 关这几个、function(entry) 自己挑；不传就直接叠上。
+--   关掉：Close(key) 不管它在第几层都能关，上下的不动；不传 key 关最上面那个。
+--   同一个 key 只有一份，再打开挪到最上面、换新参数、重建。参数表原样存，不复制。
+-- 写了 visible 的是常驻面板（HUD、引导、Toast），按状态显示，不进栈。
+-- 层（layer）是硬分档：同层里后开的盖在先开的上面，高层永远在低层上面。
+-- ---------------------------------------------------------------------------
+local function stacked(def) return def~=nil and not def.visible end
+-- 把关闭条件统一成判断函数：层号、key、key 列表或函数。
+local function matcher(filter)
+ if filter==nil then return function() return true end end
+ if type(filter)=="number" then return function(e) return e.layer==filter end end
+ if type(filter)=="string" then return function(e) return e.key==filter end end
+ if type(filter)=="table" then
+  ---@type table<string,boolean>
+ local set={};for _,k in ipairs(filter) do set[k]=true end
+  return function(e) return set[e.key]==true end
+ end
+ return filter
+end
+function Kit:index_(key) for i=#self.stack_,1,-1 do if self.stack_[i].key==key then return i end end end
+-- 打一行栈轨迹，方便溯源。
+function Kit:trace_(verb,key)
+ local names={};for i,e in ipairs(self.stack_) do names[i]=e.key end
+ print("[UI] "..verb.." "..tostring(key).." => "..(#names>0 and table.concat(names," > ") or "-"))
+end
+function Kit:fire_(name,key,props) if self.arch and self.arch.events then self.arch.events:Fire(name,key,props) end end
+-- 拿掉第 i 条并派发关闭事件。
+function Kit:remove_(i)
+ local e=table.remove(self.stack_,i)
+ self:MarkStructureDirty();self:fire_("sumeru.ui.closed",e.key)
+ return e
+end
+-- 从上往下关掉满足条件的条目，返回关了几个。
+function Kit:closeWhere_(fn)
+ local n=0
+ for i=#self.stack_,1,-1 do local e=self.stack_[i];if e and fn(e) then self:remove_(i);n=n+1 end end
+ return n
+end
+-- 打开面板：压到自己那一层的最上面；props 在 Show(ctx) 的 ctx.pageProps 和 Props(key) 里读到。
+-- 没注册、是常驻面板或当前不允许时返回 false。
+---@param opts {close:string|string[]|integer|fun(entry:table):boolean|nil}|nil
+function Kit:Open(key,props,opts)
  local def=self.panels_[key]
- if not def or def.layer~=self.Layers.Page or not self.config_.allows(def,self.app_) then return false end
- if def.shell=="overlay" then self.overlayKey_=key else self.pageKey_=key end
- self.pageProps_[key]=props or self.pageProps_[key] or {}
+ if not stacked(def) or not self.config_.allows(def,self.app_) then return false end
+ local close=opts and opts.close
+ if close=="top" then
+  local top=self.stack_[#self.stack_];if top and top.key~=key then self:remove_(#self.stack_) end
+ elseif close=="all" then self:closeWhere_(function(e) return e.key~=key end)
+ elseif close=="layer" then self:closeWhere_(function(e) return e.key~=key and e.layer==def.layer end)
+ elseif close~=nil and close~="none" then local m=matcher(close);self:closeWhere_(function(e) return e.key~=key and m(e) end) end
+ local i=self:index_(key);if i then table.remove(self.stack_,i) end
+ self.seq_=self.seq_+1
+ local entry={key=key,props=props or {},seq=self.seq_,layer=def.layer}
+ local at=#self.stack_+1
+ while at>1 and self.stack_[at-1].layer>def.layer do at=at-1 end
+ table.insert(self.stack_,at,entry)
  self.openRevision_[key]=(self.openRevision_[key] or 0)+1
- self:MarkStructureDirty()
- if self.arch and self.arch.events then self.arch.events:Fire("sumeru.ui.opened",key) end
+ self:MarkStructureDirty();self:trace_("open",key)
+ self:fire_("sumeru.ui.opened",key,entry.props)
  return true
 end
--- 保留旧调用入口，内部统一走独立页面宿主。
-function Kit:Open(key,props) return self:OpenPage(key,props) end
--- 关闭指定页面；缓存页面的 JSON 树保留，待下一次 OpenPage 重新显示。
+-- 关掉这个面板（不管在第几层）；不传 key 关最上面那个。返回是否关掉了。
 function Kit:Close(key)
- key=key or self.overlayKey_ or self.pageKey_
- if not key then return false end
- if self.overlayKey_==key then self.overlayKey_=false elseif self.pageKey_==key then self.pageKey_=false else return false end
- self.pageProps_[key]=nil;self:MarkStructureDirty()
- if self.arch and self.arch.events then self.arch.events:Fire("sumeru.ui.closed",key) end
- return true
-end
--- 显示或隐藏一个页面；页面内容仍由自己的 JSON 和控制器管理。
-function Kit:SetPageVisible(key,visible)
- if visible then return self:OpenPage(key) end
- if self.pageKey_==key then return self:Close(key) end
- return false
-end
--- 切换一个工具页面。
-function Kit:Toggle(key) if self:CurrentPage()==key then return self:Close(key) end;return self:OpenPage(key) end
-
--- 弹窗栈：Popup 层且没写 visible 的面板由框架按栈管理，后开的盖在上面，只显示栈顶。
--- 同一个 key 在栈里只有一份；再次打开会挪到栈顶、换新参数，并重建面板、重新 Show。
-local function stacked(def) return def~=nil and def.layer==Kit.Layers.Popup and not def.visible end
-function Kit:popupIndex_(key) for i=#self.popups_,1,-1 do if self.popups_[i].key==key then return i end end end
--- 打开弹窗（压到栈顶）；props 在 Show(ctx) 的 ctx.pageProps 和 PopupProps(key) 里读到。
-function Kit:OpenPopup(key,props)
- local def=self.panels_[key]
- if not stacked(def) then return false end
- local i=self:popupIndex_(key);if i then table.remove(self.popups_,i) end
- self.popups_[#self.popups_+1]={key=key,props=props or {}}
- self.openRevision_[key]=(self.openRevision_[key] or 0)+1
- self:MarkStructureDirty()
- if self.arch and self.arch.events then self.arch.events:Fire("sumeru.ui.opened",key) end
- return true
-end
--- 关闭弹窗；不传 key 关栈顶。返回是否关掉了。
-function Kit:ClosePopup(key)
  local i
- if key then i=self:popupIndex_(key) elseif #self.popups_>0 then i=#self.popups_ end
+ if key then i=self:index_(key) elseif #self.stack_>0 then i=#self.stack_ end
  if not i then return false end
- local e=table.remove(self.popups_,i)
- self:MarkStructureDirty()
- if self.arch and self.arch.events then self.arch.events:Fire("sumeru.ui.closed",e.key) end
+ local e=self:remove_(i);self:trace_("close",e.key)
  return true
 end
--- 关掉全部弹窗（换场景、清档时用），不逐个派发关闭事件。
-function Kit:ClearPopups() if #self.popups_>0 then self.popups_={};self:MarkStructureDirty() end end
--- 栈顶弹窗的 key，没有弹窗时为 nil。
-function Kit:TopPopup() local e=self.popups_[#self.popups_];return e and e.key or nil end
--- 弹窗是否在栈里（不一定在栈顶）。
-function Kit:HasPopup(key) return self:popupIndex_(key)~=nil end
--- 读取弹窗参数，不在栈里时返回空表。
-function Kit:PopupProps(key) local i=self:popupIndex_(key);return i and self.popups_[i].props or {} end
-
--- 返回最上方页面的业务键。
-function Kit:CurrentPage() return self.overlayKey_ or self.pageKey_ or (self.phaseResolver_ and self.phaseResolver_(self.app_)) end
--- 读取对应页面参数；栈管理的弹窗返回弹窗参数。
-function Kit:PageProps(key)
- key=key or self:CurrentPage()
- if stacked(self.panels_[key]) then return self:PopupProps(key) end
- return self.pageProps_[key] or {}
+-- 关掉全部；filter 可以是层号、key、key 列表或 function(entry)，只关满足的。返回关了几个。
+function Kit:CloseAll(filter)
+ local n=self:closeWhere_(matcher(filter))
+ if n>0 then self:trace_("close-all",n) end
+ return n
+end
+-- 关掉 key 上面叠的全部，回到它；key 不在栈里时什么都不做。返回关了几个。
+function Kit:CloseAbove(key)
+ local i=self:index_(key);if not i then return 0 end
+ local n=0
+ for j=#self.stack_,i+1,-1 do self:remove_(j);n=n+1 end
+ if n>0 then self:trace_("back-to",key) end
+ return n
+end
+-- 开着就关，没开就开。
+function Kit:Toggle(key,props,opts) if self:Has(key) then return self:Close(key) end;return self:Open(key,props,opts) end
+-- 最上面那个的 key 和参数；传 layer 只看这一层。栈空时为 nil。
+---@return string|nil,table|nil
+function Kit:Top(layer)
+ for i=#self.stack_,1,-1 do local e=self.stack_[i];if layer==nil or e.layer==layer then return e.key,e.props end end
+ return nil,nil
+end
+-- 在不在栈里（不一定在最上面）。
+function Kit:Has(key) return self:index_(key)~=nil end
+-- 打开参数和打开序号（每打开一次加一）；不在栈里时返回空表和 0。
+---@return table,integer
+function Kit:Props(key) local i=self:index_(key);if i then local e=self.stack_[i];return e.props,e.seq end;return {},0 end
+-- 栈里有几个；传 layer 只数这一层。
+function Kit:Count(layer)
+ if layer==nil then return #self.stack_ end
+ local n=0;for _,e in ipairs(self.stack_) do if e.layer==layer then n=n+1 end end;return n
+end
+-- 整个栈的副本，从底到顶，供溯源和测试。
+---@return {key:string,layer:integer,seq:integer,props:table}[]
+function Kit:Stack()
+ local out={};for i,e in ipairs(self.stack_) do out[i]={key=e.key,layer=e.layer,seq=e.seq,props=e.props} end;return out
+end
+-- 不再被 allows 允许的条目拿掉（阶段变了、宿主换了）。
+function Kit:pruneStack_()
+ for i=#self.stack_,1,-1 do
+  local e=self.stack_[i];local def=self.panels_[e.key]
+  if not def or not self.config_.allows(def,self.app_) then self:remove_(i);self:trace_("drop",e.key) end
+ end
+end
+-- 顶层实例的画面层级：layer*100，栈上面板再加它在本层的位置。
+function Kit:zOf_(def)
+ local base=(def.layer or 0)*100
+ if not stacked(def) then return base end
+ local n=0
+ for _,e in ipairs(self.stack_) do if e.layer==def.layer then n=n+1 end;if e.key==def.key then return base+n end end
+ return base
 end
 -- 标记结构需要增量同步。
 function Kit:MarkStructureDirty() self.structureDirty_=true end
@@ -177,24 +238,11 @@ function Kit:MarkStructureDirty() self.structureDirty_=true end
 function Kit:MarkDataDirty() self.dataDirty_=true end
 -- 刷新当前可见页面；隐藏缓存页面不会被旧数据重新绘制。
 function Kit:RefreshVisiblePages() self:refresh_() end
--- 丢弃不属于当前阶段的显式页面，缓存页面会在宿主切换时统一卸载。
-function Kit:SyncPhasePage(app)
- self.app_=app or self.app_
- if self.pageKey_ and (not self.panels_[self.pageKey_] or not self.config_.allows(self.panels_[self.pageKey_],self.app_)) then
-  self.pageKey_=false
- end
- if self.overlayKey_ and (not self.panels_[self.overlayKey_] or not self.config_.allows(self.panels_[self.overlayKey_],self.app_)) then
-  self.overlayKey_=false
- end
- self:MarkStructureDirty()
-end
--- 判断面板可见性，隐藏缓存页不参与命中测试。
+-- 判断面板可见性：栈上面板在栈里就显示（被盖住的也显示），常驻面板看 visible。
 function Kit:panelVisible_(def,app)
  if not self.config_.allows(def,app) then return false end
- if def.layer==self.Layers.Page then return (def.shell=="overlay" and self.overlayKey_ or self.pageKey_)==def.key end
- if def.layer==self.Layers.PhasePage then return not self.pageKey_ and self.phaseResolver_ and self.phaseResolver_(app)==def.key end
- if stacked(def) then return self:TopPopup()==def.key end
- return not def.visible or def.visible(app,self)==true
+ if stacked(def) then return self:index_(def.key)~=nil end
+ return def.visible(app,self)==true
 end
 -- 对外查询面板是否打开。
 function Kit:IsOpen(key) local d=self.panels_[key];return d and self:panelVisible_(d,self.app_) or false end
@@ -212,7 +260,7 @@ end
 -- 构造独立面板上下文；capsule 为宿主胶囊在画面内的位置（无胶囊时为 nil），供贴顶控件局部让位。
 function Kit:context_(key,metrics,frame)
  return {app=self.app_,ui=self,panelKey=key,w=metrics.w,h=metrics.h,map=metrics.map,capsule=metrics.capsule,frame=frame,
-  pageProps=self:PageProps(key),host=self.host_}
+  pageProps=(self:Props(key)),host=self.host_}
 end
 -- 隐藏时禁用命中，显示时恢复原始策略，避免透明宿主拦截下层点击。
 function Kit:setEntryVisible_(entry,visible,reason)
@@ -281,9 +329,11 @@ function Kit:reconcile_(metrics,keys,resized)
   end
  end
  for _,entry in ipairs(self.active_) do
-  entry.context.pageProps=self:PageProps(entry.key)
+  entry.context.pageProps=(self:Props(entry.key))
   if resized then entry:Resize(size) end
   self:setEntryVisible_(entry,self:panelVisible_(entry.def,self.app_),"page-change")
+  local z=self:zOf_(entry.def)
+  if entry.root and entry.z~=z then entry.z=z;entry.root:SetZIndex(z) end
  end
  self.activeKeys_=keys;self.structureDirty_=false;self.dataDirty_=true
 end
@@ -313,6 +363,7 @@ end
 function Kit:Flush(app)
  if not self.app_ then return end
  self.app_=app or self.app_;self:ensureRoot_(self.metrics_(self.app_))
+ self:pruneStack_()
  local m=self.metrics_(self.app_)
  local left=(m.vw-m.w)/2
  local signature=table.concat({m.vw,m.vh,m.w,m.h},":")

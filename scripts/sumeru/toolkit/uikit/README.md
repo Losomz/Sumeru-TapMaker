@@ -23,7 +23,7 @@ UIKit:Configure({
 Components:RegisterWidget("MyButton",function() return require("ui.MyButton") end)
 Components:RegisterTemplate("Card","ui/components/card/card.ui.json","ui.components.card.card")
 
-UIKit:RegisterPanel("home",{shell="main",layer=UIKit.Layers.PhasePage})
+UIKit:RegisterPanel("home",{shell="main",layer=UIKit.Layers.Page})
 UIKit:Attach(app,metrics)
 ```
 
@@ -43,50 +43,85 @@ UIKit:Attach(app,metrics)
 
 项目需要为所有 JSON 控件注入统一外观时，可调用 `require("sumeru.toolkit.uikit.Json").SetWidgetInitializer(fn)`。回调接收 Widget，在每次加载模板时遍历执行，包含动态条目的控件；不设置时保持默认行为。业务布局仍保存在 JSON 中。
 
-## 弹窗栈
+## 面板栈
 
-弹窗的打开和关闭都经过框架，由框架维护弹窗栈。项目不要自己记一份弹窗列表。
+页面、弹窗、小弹窗都是面板，区别只在登记时的几个字段。没写 `visible` 的面板都放在框架的一份有序列表里，从底到顶就是画面顺序。项目不要自己再记一份页面或弹窗列表。
 
-**注册**：写在 `Popup` 层，不写 `visible`：
+**面板的几种写法**
 
-```lua
-UIKit:RegisterPanel("confirm",{shell="overlay",layer=UIKit.Layers.Popup,modal=true})
-```
+| 写法 | 登记 | 说明 |
+|---|---|---|
+| 整页 | `{shell="main",layer=UIKit.Layers.Page}` | 切场景时用 `Open(key,props,{close="all"})` 换掉全部 |
+| 弹窗 | `{shell="overlay",layer=UIKit.Layers.Popup,modal=true}` | `modal` 吞掉点击，暗底是布局根节点自己的背景 |
+| 缓存页 | 再加 `keepMounted=true`，可加 `scope=function(app) … end` | 关掉后实例留着、藏起来，下次打开重新 `Show`；scope 变了就销毁 |
+| 常驻 | 写 `visible=function(app,kit) … end` | HUD、引导、加载遮罩这类按状态显示的，不进栈，`Open` 打不开 |
 
-**接口**：
+**接口**
 
 | 接口 | 说明 |
 |---|---|
-| `OpenPopup(key,props)` | 压到栈顶并显示。只显示栈顶，下面的先隐藏。同一个 key 在栈里只有一份，再次打开会挪到栈顶、换新参数。返回是否打开（没注册或不是栈管理的弹窗返回 false） |
-| `ClosePopup(key)` | 关掉这个弹窗；不传 key 关栈顶。返回是否关掉了 |
-| `ClearPopups()` | 全部关掉（换场景、清档时用） |
-| `TopPopup()` | 栈顶弹窗的 key，没有弹窗时为 `nil` |
-| `HasPopup(key)` | 这个弹窗在不在栈里（不一定在栈顶） |
-| `PopupProps(key)` | 打开时传的参数，不在栈里返回 `{}`。控制器的 `Show(ctx)` 里 `ctx.pageProps` 也是它 |
+| `Open(key,props,opts)` | 压到自己那一层的最上面。默认不关别的，底下的照样显示。`opts.close` 决定先关谁，见下表。没注册、是常驻面板或 `allows` 不允许时返回 false |
+| `Close(key)` | 关掉这个，不管它在第几层，上下的不动；不传 key 关最上面那个。返回是否关掉了 |
+| `CloseAll(filter)` | 关掉全部；`filter` 可以是层号、key、key 列表或 `function(entry)`，只关满足的。返回关了几个 |
+| `CloseAbove(key)` | 关掉 key 上面叠的全部，回到它 |
+| `Toggle(key,props,opts)` | 开着就关，没开就开 |
+| `Top(layer)` | 最上面那个的 key 和参数；传 layer 只看这一层；栈空返回 nil |
+| `Has(key)` | 在不在栈里（不一定在最上面） |
+| `Props(key)` | 打开参数和打开序号 `props,seq`（每打开一次加一）；不在栈里返回 `{},0`。控制器 `Show(ctx)` 里的 `ctx.pageProps` 也是这份参数 |
+| `Count(layer)` | 栈里有几个；传 layer 只数这一层 |
+| `Stack()` | 整个栈的副本 `{key,layer,seq,props}[]`，从底到顶，用来溯源、写测试 |
+| `IsOpen(key)` | 是否正在显示（常驻面板按 visible 算） |
 
-- 每次 `OpenPopup` 都算一次重新打开：框架销毁旧实例，重挂模板，再调 `Show`。所以先关再开同一个弹窗（比如把「全灭」换成「战报」），哪怕在同一帧里，面板也会按新参数重画。面板不用写 `Refresh` 去比对参数、补画。
-- 打开、关闭会派发 `sumeru.ui.opened` / `sumeru.ui.closed`（参数是 key），和整页一样。
-- 被盖住的弹窗露出来时，按原来的参数重新 `Show`。
-- 写了 `visible` 的 Popup 层面板照旧按 `visible` 判断显示，不进弹窗栈。老项目同步框架后不受影响。
+| `opts.close` | 先关掉 |
+|---|---|
+| 不传 / `"none"` | 不关，直接叠上（默认） |
+| `"top"` | 最上面那个（换掉它） |
+| `"all"` | 全部 |
+| `"layer"` | 和它同一层的 |
+| `"key"` / `{"a","b"}` | 这几个 |
+| `function(entry)` | 返回 true 的（entry 有 `key,layer,seq,props`） |
 
-**自动弹出的弹窗用事件触发**：不是玩家点按钮打开的弹窗（结算、全灭、离线收益……），不要在 update 里看状态决定开不开。业务动作做完、状态落定之后发一个事件，在监听里打开弹窗：
+**规则**
+- 层是硬分档：同一层里后开的盖在先开的上面，高层永远在低层上面。`Top()` 就是画面最上面那个。框架给顶层实例设 `zIndex = layer*100 + 在本层的位置`，常驻面板为 `layer*100`。
+- 被盖住的面板照样挂着、照样 `Refresh` / `Update`，不藏也不销毁；点击被上面 modal 的根挡住。上面那层里点了按钮，回调改的是底下活着的控制器，关掉上面那层就看到结果，不用为“露出来重画”写补丁。
+- 同一个 key 只有一份：再打开挪到最上面、换新参数，并销毁旧实例重挂模板再 `Show`（缓存页只重新 `Show`）。所以同一帧里先关再开同一个面板也会按新参数重画。
+- 参数表原样存、不复制，缓存页可以用 `self.openProps~=props` 判断是不是新打开。
+- `allows` 不再允许的条目在下一次 `Flush` 时自动拿掉。
+- 每次打开、关闭都打一行栈轨迹：`[UI] open confirm => home > storage > confirm`。
+- 每次压栈派发 `sumeru.ui.opened`（key, props），每次拿掉派发 `sumeru.ui.closed`（key），关全部、`CloseAbove`、`allows` 拿掉也逐个派发。
+- 逻辑复杂、要单独控制的（比如切场景先过加载关卡、工具页互相顶掉、设置页记住从哪来），在项目自己的门面里用上面的接口组合实现，框架不加特例。
+
+**自动弹出的面板用事件触发**：不是玩家点按钮打开的（结算、全灭、离线收益……），不要在 update 里看状态决定开不开。业务动作做完、状态落定之后发一个事件，在监听里打开：
 
 ```lua
 -- 业务：一局打完
 arch.events:Fire("run.over",res)
 -- 监听（启动时注册一次）
-arch.events:On("run.over",app,function(res) UIKit:OpenPopup("battle",{res=res}) end)
+arch.events:On("run.over",app,function(res) UIKit:Open("battle",{res=res}) end)
 ```
 
-- 用 `Fire` 当场派发：弹窗在动作返回前就已经进栈，后面的代码和测试可以直接读 `TopPopup()`。
-- 玩家在弹窗里点按钮（关闭、复活、选一项），直接调 `ClosePopup` / `OpenPopup`，不用绕事件。
+- 用 `Fire` 当场派发：面板在动作返回前就已经进栈，后面的代码和测试可以直接读 `Top()`。
+- 玩家在面板里点按钮（关闭、复活、选一项），直接调 `Close` / `Open`，不用绕事件。
 - 重进某个页面要补回弹窗（读档后停在待选阶段）时，监听 `sumeru.ui.opened` 判断是不是那个页面，再按当前状态发一次对应事件。
 
-**老项目迁移**：
-1. 删掉项目自己的弹窗列表。`Popup` / `ClosePopup` / `TopPopup` / `PopupProps` 这类门面方法改成转调上面的接口，清空列表改成 `ClearPopups()`。
-2. 弹窗注册删掉 `visible=栈顶判断`。
-3. 删掉 `ClosePopup(k);Popup(k,props)` 里多余的关闭；面板里为「同帧重开」写的补画逻辑也删掉。
-4. update 里按状态开关弹窗的代码，改成上面的事件写法。
+**旧接口对照**（已删除）
+
+| 旧 | 新 |
+|---|---|
+| `OpenPage(key,props)` | `Open(key,props,{close=…})`，换掉旧页面要自己写 close |
+| `Close(key)`（只认当前页） | `Close(key)`，栈里哪一层都行 |
+| `SetPageVisible` / `CurrentPage` / `PageProps` | `Open`/`Close` / `Top()` / `Props(key)` |
+| `OpenPopup` / `ClosePopup` / `ClearPopups` | `Open` / `Close` / `CloseAll(UIKit.Layers.Popup)` |
+| `TopPopup` / `HasPopup` / `PopupProps` | `Top(UIKit.Layers.Popup)` / `Has` / `Props` |
+| `SetPhaseResolver` + `Layers.PhasePage` | 常驻面板：`visible=function(app) return 阶段(app)==key end` |
+| `SyncPhasePage` | 不用调，`Flush` 自动拿掉不允许的 |
+| 被盖住的弹窗隐藏、露出来重建 | 被盖住的照样显示，不重建 |
+
+**老项目迁移**
+1. 删掉项目自己的页面、弹窗列表。门面方法（`Go` / `Popup` / `TopPopup` / `PopupProps` …）改成转调上面的接口。
+2. 栈顶判断写的 `visible` 删掉，变成栈上面板；按游戏状态显示的留着当常驻面板。
+3. “有没有弹窗盖着”的判断用 `Top(UIKit.Layers.Popup)` 或 `Count(UIKit.Layers.Popup)`，不要用 `Top()`（页面也在栈里）。
+4. 原来靠“被盖住就销毁、露出来重建”刷新的面板，确认上面那层改完数据后底下画面是对的。
 
 ## 通用提示 Toast
 
@@ -96,7 +131,7 @@ arch.events:On("run.over",app,function(res) UIKit:OpenPopup("battle",{res=res}) 
 
 **由框架负责，配置改不了**：
 - 量文字、折行，底板随行数长高并居中；
-- 新提示立即替换旧的，文字相同也重播动画；
+- 几条可以同时在：新的排在最下面，各自计时消失，满了先挤掉最早的；一样的字不另起一条，移到最下面重新计时；
 - 不传时长时按字数定时长；
 - 提示不拦截点击。
 

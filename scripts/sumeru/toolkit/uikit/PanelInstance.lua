@@ -7,6 +7,7 @@ local Json=require("sumeru.toolkit.uikit.Json")
 ---@field revision integer?
 ---@field scope any
 ---@field shell string?
+---@field z integer? UIKit 设的画面层级（layer*100 + 在本层的位置）
 local Panel={};Panel.__index=Panel
 -- 复制实例上下文，子面板不能改写父面板的打开参数。
 local function copy(source,target)

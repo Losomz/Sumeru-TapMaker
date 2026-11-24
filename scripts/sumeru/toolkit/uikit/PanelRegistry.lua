@@ -92,6 +92,6 @@ return Registry
 ---@field props table?
 ---@field components string[]?
 ---@field modal boolean?
----@field keepMounted boolean?
+---@field keepMounted boolean? 关掉后实例留着（藏起来），下次打开重新 Show
 ---@field scope (fun(app:table):any)?
----@field visible (fun(app:table,kit:table):boolean)?
+---@field visible (fun(app:table,kit:table):boolean)? 写了就是常驻面板（按状态显示、不进面板栈）；不写就用 UIKit:Open 打开
