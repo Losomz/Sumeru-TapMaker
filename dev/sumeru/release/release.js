@@ -1086,7 +1086,8 @@ async function cmdRenumber(argv) {
     delete rec.check;
     saveRec(rec);
     const paths = [rel(oldDir), rel(newDir), rel(readme)];
-    git(["add", "-A", "--", ...paths]);
+    // git mv 过的旧目录已经不在了，git add 带上它会报 pathspec 不匹配；删掉的部分 git mv 已经记进暂存区
+    git(["add", "-A", "--", ...paths.filter((p) => fs.existsSync(path.join(ROOT, p)))]);
     git(["commit", "-q", "-m", `🔖 release: ${from} 被拒重建，改记 ${to}（公告 ${rec.notice} 照旧）`, "--", ...paths]);
     ok("改号", `${from} → ${to}：记录目录、发布清单、版本表已改，提交 ${headCommit()}；公告 ${rec.notice} 不动`);
     ok("下一步", "改好代码后 prepare → 构建 → 发布页刷新后点更新 → finish");
