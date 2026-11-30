@@ -9,7 +9,7 @@ SDK 用项目里官方原样的 `scripts/sdk/GameAlgo.lua`（2.1.5-lua 起，里
 | | 框架定死 | 游戏能填 |
 |---|---|---|
 | 概览、留存 | 标准块，原样 | 无 |
-| 广告收入 | 收入、LTV 标准块；`ad_view` 由 AdKit 在广告入口自动报 | 调广告时传广告位 key |
+| 广告收入 | 收入、LTV 标准块；`ad_view` 在 AdKit 走 gamealgo 策略时由 SDK 报 | 调广告时传广告位 key |
 | 启动 | `boot_begin`、`boot_ready{sec,retries,manual}`、`boot_fail`、`boot_retry` | 无 |
 | 新用户流程 | 里程碑漏斗，只有 `new_user` / `global` 两类 | 节点名（中文） |
 | 玩法 | `level_start` / `level_end`；字段 `level_attempt_id`、`level_id`、`level_no`、`mode`、`level_name`、`result`（只有 win / lose / quit）；玩法页三张表：每日玩法次数、区间成败（按玩法）、各关成败 | `mode`、`level_name` 的值；`level_end` 最多 3 个额外字段，先在 `Init` 和 `game.json` 里声明，每个配一张图 |
@@ -46,7 +46,9 @@ TelemetryKit.LevelEnd({level_attempt_id=id,level_id="sword",level_no=3,mode="亲
 TelemetryKit.Milestone("new_user","首次开炉")
 ```
 
-广告不用在这里调：`AdKit:ShowRewardVideo(done,key)` / `AdReward:Reward(key,grant)` 传了广告位 key，AdKit 自己报 `ad_view`（见 [AdKit](../adkit/README.md)）。
+广告不用在这里调：`AdKit:ShowRewardVideo(done,key)` / `AdKit:Show(key,onResult)` / `AdReward:Reward(key,grant)` 传广告位 key。这里 Init 成功的话，之后建的 AdKit 选 gamealgo 策略，由 SDK 放广告、报 `ad_view`；没成功就选 platform，直接调宿主、不报（见 [AdKit](../adkit/README.md)）。
+
+SDK 自己的日志：测试环境全打；正式包只打带 fail / error / reject / timeout 的行和激励广告那几行（`reward ad request … accepted=`、重复回调被丢掉），玩家反馈广告问题时在真机日志里能看到宿主到底返回了什么。
 
 ## 接口
 
@@ -59,7 +61,7 @@ TelemetryKit.Milestone("new_user","首次开炉")
 | `Boot(name,data)` | `begin` / `ready` 每次启动各一次；`fail`、`retry` 每次都报；`auto_retry` 不报 |
 | `AttemptId(prefix)` | 生成一次尝试的 ID |
 | `UseSdk(fake,cfg)` | 测试用：换成假 SDK（记下每条上报），`cfg` 同 `Init`；传 nil 换回没初始化 |
-| `ShowRewardVideoAd(key,cb)` / `AdClosed(key,result)` / `AdId(key)` | AdKit 用，游戏不用直接调 |
+| `AdsReady()` / `ShowRewardVideoAd(key,cb)` / `AdId(key)` | AdKit 用，游戏不用直接调。`AdsReady` 是 AdKit 选策略时问的；`ShowRewardVideoAd` 返回值原样交回，没就绪、key 没登记返回 false 和原因 |
 
 ## 看板和事件词典
 

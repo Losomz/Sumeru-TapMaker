@@ -1,5 +1,5 @@
 -- 数据后台（GameAlgo）固定上报：事件名、字段、看板都由框架定死，游戏只填少数几个值。
--- 固定：启动（boot_*）、一关的开始和结束（level_start / level_end）、里程碑、广告曝光（ad_view，AdKit 自动报）。
+-- 固定：启动（boot_*）、一关的开始和结束（level_start / level_end）、里程碑、广告曝光（ad_view，AdKit 走 gamealgo 策略时 SDK 自己报）。
 -- 游戏能填：mode、level_name 这些值；里程碑节点名；level_end 最多 3 个事先声明的额外字段。别的字段一律丢掉，不开放自定义事件。
 -- SDK 用项目里官方原样的 scripts/sdk/GameAlgo.lua（2.1.5-lua 起）；没加载上、出错、网络不通，这里都只是空操作，不影响游戏。
 ---@class SumeruTelemetryKit
@@ -39,9 +39,9 @@ local function call(name,...)
  return res,err
 end
 
--- SDK 日志：调试时全打；正式包只留失败类，真机好查。
+-- SDK 日志：调试时全打；正式包只留失败类和激励广告那几行（请求受理没有、重复回调），真机好查。
 local function logger(line)
- if debugMode or line:find("fail") or line:find("error") or line:find("reject") or line:find("timeout") then print(line) end
+ if debugMode or line:find("fail") or line:find("error") or line:find("reject") or line:find("timeout") or line:find("reward ad") then print(line) end
 end
 
 -- 额外字段：最多 3 个，名字只能小写字母数字下划线、不能和固定字段重名，类型 string / number / boolean。不合规的整份不认，打一行。
@@ -177,39 +177,29 @@ function Kit.Boot(name,data)
  elseif name=="retry" then call("TrackEvent","boot_retry",{manual=num(data.manual)}) end
 end
 
----------------------------------------------------------------- 广告（AdKit 调，游戏不用直接碰）
+---------------------------------------------------------------- 广告（AdKit 的 gamealgo 策略调，游戏不用直接碰）
+-- GameAlgo 能不能代放广告：初始化成功、SDK 有 ShowRewardVideoAd。AdKit 建的时候按它选一次策略。
+---@return boolean
+function Kit.AdsReady() return ga~=nil and type(ga.ShowRewardVideoAd)=="function" end
+
 -- 这个广告位 key 登记的 gap_ ID；没登记返回 nil。
 ---@param key string?
 ---@return string?
 function Kit.AdId(key) return key and ads[key] or nil end
 
 -- 交给 SDK 代放：它调宿主 sdk:ShowRewardVideoAd，收场时自己报 ad_view，再把结果交给 cb。
--- 没就绪、key 没登记时返回 nil，调用方自己放（再用 AdClosed 补报）；返回 true / false 是宿主受理没有。
+-- 返回值原样交回（宿主返回 nil 时 SDK 给 false），结果只看回调。没就绪、key 没登记返回 false 和原因，不调宿主。
 ---@param key string?
 ---@param cb fun(result:table?)
----@return boolean?
+---@return any accepted
+---@return string? err
 function Kit.ShowRewardVideoAd(key,cb)
+ if not Kit.AdsReady() then return false,"GameAlgo 没就绪" end
  local id=Kit.AdId(key)
- if not ga or not id or type(ga.ShowRewardVideoAd)~="function" then return nil end
+ if not id then warn("没登记的广告位："..tostring(key));return false,"广告位没登记："..tostring(key) end
  local accepted,err=call("ShowRewardVideoAd",id,cb,{})
  if accepted~=true and err then warn("广告 "..tostring(key).." 没放出来："..tostring(err)) end
- return accepted==true
-end
-
--- 调用方自己放的广告，宿主回调了就补报一次 ad_view（提前关闭、失败也报，跟 SDK 代放一样），trackId 原样带上。
----@param key string?
----@param result table?
-function Kit.AdClosed(key,result)
- if not ga or not key then return end
- local id=ads[key]
- if not id then warn("没登记的广告位："..tostring(key));return end
- local trackId=nil
- if type(ga.ExtractAdTrackId)=="function" then
-  local ok,v=pcall(ga.ExtractAdTrackId,result)
-  if ok then trackId=v end
- end
- call("TrackAdPlacement",id,0,"taptap",{trackId=trackId})
- if not trackId then warn("广告回调没有 trackId："..tostring(key)) end
+ return accepted,err
 end
 
 return Kit

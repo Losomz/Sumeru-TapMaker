@@ -16,6 +16,9 @@
 | `UI.Sprite{...}` 报 redundant-parameter、`SetStyle` 要字符串 | 类名 `Sprite` 跟引擎原生 UI 的 `Sprite` 撞名，LSP 认错 | 外面套一层 `UI.Panel`，挪位置、改大小走那层；构造那行 `---@diagnostic disable-next-line: redundant-parameter` |
 | 新版本一上线，老玩家从头开始（存档被清） | 旧 SaveKit 版本号对不上就当新档；拾荒日记 1.0.14 只加了三个字段却把版本 9 升到 10 | 现在读档永远不清档：缺的补默认值、多的丢掉，版本号只决定跑哪些 `migrate` 修补。没上线不动版本号；上线后只加字段也不用写修补。发版前用上一版的真存档跑一遍读档（见 `toolkit/savekit/README.md`“版本修补”） |
 | 手机上每次打开本地存档都是空的，每次都问要不要用云端的 | 存档目录里另写了留底文件（拾荒日记 1.0.16 起写 `<key>.v9.bak`、`.before-cloud.bak`） | 存档目录只放存档本身；`SaveKit:Load` 会删掉以前写下的 `.bak` 并在日志里列出目录（见 `toolkit/savekit/README.md`“存档目录”） |
+| 广告返回后等很久，或看完后买卖按钮不能点 | 宿主结果缺失或迟到，游戏一直占着交互 | 用 `AdKit:ShowRewardVideo` 统一结算。回到游戏满三秒即结束，保留次数；等待期间只灰广告按钮。错误弹窗的「发送反馈」只上报本次诊断。见 [AdKit](toolkit/adkit/README.md#结算与反馈) |
+| 广告一会儿走 GameAlgo、一会儿走宿主，出了问题分不清是哪条 | 每次放广告都先问 GameAlgo 能不能代放，不能就改调宿主再补报，两条路杂在一个函数里 | AdKit 建的时候按顺序选一个策略（blocked / simulate / gamealgo / platform），之后只交给它，不再判断。要在 TelemetryKit.Init 之后建；全局只建一个 |
+| `time:GetTimeSinceEpochMs()` 报 error in function | `Time` 上的 `GetTimeSinceEpochMs` / `GetTimeSinceEpoch` / `GetSystemTime` 是静态函数，用实例 `time` 调类型对不上 | 用类名调：`Time:GetTimeSinceEpochMs()`（返回小数，取整再用） |
 
 ## 事件中心
 
@@ -50,8 +53,8 @@
 - [AudioKit](toolkit/audiokit/README.md)
 - [SaveKit：按结构声明合并的存档读写；CloudSync 云存档（clientCloud 多存一份，冲突让玩家选）](toolkit/savekit/README.md)
 - [LoadKit：资源分包按需下载与后台预取](toolkit/loadkit/README.md)
-- [AdKit：激励视频、免广与次数规则 AdFree、广告奖励统一入口 AdReward、电脑版提示移步手机端、广告位配置](toolkit/adkit/README.md)
-- [TelemetryKit：数据后台固定上报，事件、字段、看板框架定死，游戏只填 mode / 关名 / 里程碑节点，广告曝光由 AdKit 自动报](toolkit/telemetrykit/README.md)
+- [AdKit：激励视频唯一入口（建的时候选一个策略）、免广与次数规则 AdFree、广告奖励统一入口 AdReward、电脑版提示移步手机端、广告位配置](toolkit/adkit/README.md)
+- [TelemetryKit：数据后台固定上报，事件、字段、看板框架定死，游戏只填 mode / 关名 / 里程碑节点，广告曝光在 AdKit 走 gamealgo 时由 SDK 报](toolkit/telemetrykit/README.md)
 - [EnvKit：运行环境（全局 Model "Env"），启动参数 -sumeru_dev 认测试环境，测试面板、广告跳过等测试功能按它开关](toolkit/envkit/README.md)
 - [RedeemKit：兑换码，游戏内置码（存档记领取）+ TapTap 礼包无服务器兑换（Maker 真机需白名单）](toolkit/redeemkit/README.md)
 - [RankKit：排行榜，clientCloud 整数云变量 + TapTap 昵称，只记历史最高，截图可模拟](toolkit/rankkit/README.md)

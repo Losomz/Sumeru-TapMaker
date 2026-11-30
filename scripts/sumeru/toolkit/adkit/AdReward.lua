@@ -10,10 +10,15 @@ local AdReward={};AdReward.__index=AdReward
 AdReward.TEXTS={
  cap="今天的广告次数用完了，明天再来",
  limit="今天的次数用完了，明天再来",
- unavailable="广告暂不可用，请稍后重试",
+ unavailable="糟糕，广告没能开播，本次没扣次数。",
  device="因设备限制，无法观看广告，\n请移步手机端", -- 电脑版（AdKit blocked）；按逗号换行，免得「手机端」被折开
- incomplete="需完整观看广告才能获得奖励",
- failed="广告播放失败，请稍后重试",
+ incomplete="广告没看完，本次没扣次数。",
+ failed="糟糕，广告播放失败了，本次没扣次数。",
+ timeout="糟糕，回到游戏三秒还没等到广告结果，本次没扣次数。",
+ no_response="糟糕，广告一直没回应，本次没扣次数。",
+ invalid="糟糕，广告结果没能读出来，本次没扣次数。",
+ reward_error="糟糕，奖励入账出了岔子，本次没扣次数。",
+ denied="这份奖励已经失效了，本次没扣次数。",
  progress="免广进度 %d/%d",              -- 当天已看、当天目标
  qualified="今日免广已解锁",
  passStarted="连续 %d 天达标，免广 %d 天",  -- 连续天数、免广天数
@@ -22,13 +27,25 @@ AdReward.TEXTS={
  claimed="今日 %d/%d",                   -- 当天已领、当天总上限
 }
 
----@param config {ad:SumeruAdKit,rules:SumeruAdFree,state:fun():table,notice:fun(text:string)?,save:fun()?,onStart:fun(placement:string?)?,onEnd:fun()?,texts:table<string,string>?}
+---@class SumeruAdRewardConfig
+---@field ad SumeruAdKit
+---@field rules SumeruAdFree
+---@field state fun():table
+---@field notice? fun(text:string)
+---@field save? fun()
+---@field onStart? fun(placement:string?)
+---@field onEnd? fun()
+---@field onError? fun(dialog:table,record:SumeruAdRecord)
+---@field texts? table<string,string>
+
+---@param config SumeruAdRewardConfig
 function AdReward.new(config)
  local self=setmetatable({},AdReward)
  self.ad=assert(config.ad,"AdReward 需要 ad（AdKit 实例）")
  self.rules=assert(config.rules,"AdReward 需要 rules（AdFree 实例）")
  self.state=assert(config.state,"AdReward 需要 state（返回存档里免广状态表的函数）")
  self.notice=config.notice;self.save=config.save;self.onStart=config.onStart;self.onEnd=config.onEnd
+ self.onError=config.onError
  self.texts={}
  for k,v in pairs(AdReward.TEXTS) do self.texts[k]=v end
  for k,v in pairs(config.texts or {}) do self.texts[k]=v end
@@ -54,24 +71,57 @@ function AdReward:ProgressText(out)
  return nil
 end
 
--- 播一次激励视频：完整看完才计次、交给 onDone(outcome) 并存档；没看完或不可用只提示。
--- AdKit 保证回调恰好一次，所以 onStart 之后 onEnd 一定会被调用。
-local function play(self,placement,onDone)
+-- 发起和回调之间可能换档、跨天、用尽额度，或者业务对象已经失效。
+local function settleView(self,state,day,key,grant,record)
+ local allowed,why
+ if self.state()==state then allowed,why=self.rules:Check(state,key) end
+ if not allowed or state.todayKey~=day then
+  record.outcome,record.detail="denied",self.texts[why] or self.texts.denied
+  return record.detail
+ end
+ local text
+ if grant then
+  local called,value=pcall(grant)
+  if not called then
+   record.outcome,record.detail="reward_error","奖励处理出错："..tostring(value)
+   return self.texts.reward_error
+  end
+  if not value then
+   record.outcome,record.detail="denied",self.texts.denied
+   return record.detail
+  end
+  text=value
+  self.rules:AddUse(state,key)
+  record.rewarded=true
+ end
+ local out=self.rules:RecordView(state)
+ record.spent=1
+ persist(self)
+ return join(text,self:ProgressText(out))
+end
+
+local function play(self,placement,state,key,grant)
  if self.ad:IsBlocked() then say(self,self.texts.device);return false end
- if not self.ad:CanRequest() then say(self,self.texts.unavailable);return false end
- if self.onStart then self.onStart(placement) end
- return self.ad:ShowRewardVideo(function(result)
+ local day=state.todayKey
+ return self.ad:ShowRewardVideo(function(result,record)
   if self.onEnd then self.onEnd() end
+  local text
   if result.success==true then
-   onDone(self.rules:RecordView(self.state()))
-   persist(self)
-  elseif result.msg=="embed manual close" then say(self,self.texts.incomplete)
-  else say(self,self.texts.failed) end
- end,placement)
+   text=settleView(self,state,day,key,grant,record)
+  elseif record.outcome=="rejected" then text=self.texts.unavailable
+  else text=self.texts[record.outcome] or self.texts.failed end
+  if self.onError and record.outcome~="ok" and record.outcome~="incomplete" and record.outcome~="denied" then
+   self.onError(self.ad:ErrorDialog(record,text),record)
+  else
+   say(self,text)
+  end
+ end,placement,function()
+  if self.onStart then self.onStart(placement) end
+ end)
 end
 
 -- 广告奖励唯一入口。key 是广告点：按它限次，也是数据后台的广告位 key（交给 AdKit 报 ad_view，也交给 onStart）。
--- grant() 发奖并返回提示；返回 nil 表示奖励已失效，不发也不计这个点的次数（看完的那次广告照样计入当天总次数）。
+-- grant() 发奖并返回提示；返回 nil 表示奖励已失效，本次不扣总次数、点位次数，也不推进免广。
 -- 返回 true 表示已经免广直领，或广告已经开始播放。
 ---@param key string
 ---@param grant fun():string?
@@ -90,11 +140,7 @@ function AdReward:Reward(key,grant)
   persist(self)
   return true
  end
- return play(self,key,function(out)
-  local text=grant()
-  if text then self.rules:AddUse(self.state(),key) end
-  say(self,join(text,self:ProgressText(out)))
- end)
+ return play(self,key,state,key,grant)
 end
 
 -- 只看广告推进免广进度、没有奖励（如公告栏的「看广告 · 免广进度 +1」）；已免广时不播。同样占当天总次数。
@@ -107,7 +153,7 @@ function AdReward:Watch(placement)
  if s.qualifiedToday then say(self,self.texts.freeToday);return false end
  local ok,why=self.rules:Check(state,nil)
  if not ok then say(self,self.texts[why]);return false end
- return play(self,placement,function(out) say(self,self:ProgressText(out)) end)
+ return play(self,placement,state,nil,nil)
 end
 
 return AdReward
