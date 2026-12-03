@@ -66,6 +66,18 @@
       "fields": {
         "manual": { "type": "number", "required": true, "desc": "第几次手动重试" }
       }
+    },
+    "_ad_issue": {
+      "desc": "激励广告非正常完播与超时保底自动诊断（AdKit 结算自动上报，独立于 ad_view，不影响收入统计）",
+      "fields": {
+        "placement": { "type": "string", "required": true, "desc": "广告位 key" },
+        "outcome": { "type": "string", "required": true, "desc": "结局：timeout_aid 保底发奖、timeout_exhausted 保底用完、timeout_denied 现场失效、fail 回调失败、rejected 未受理、invalid 格式异常、cancelled 玩家取消、reward_error 发奖异常" },
+        "granted": { "type": "boolean", "required": true, "desc": "本次是否给玩家发放了奖励（含保底）" },
+        "aid_left": { "type": "number", "required": true, "desc": "结算后今日剩余保底次数" },
+        "elapsed_ms": { "type": "number", "required": true, "desc": "从点击到结算的真实毫秒数" },
+        "ret": { "type": "string", "desc": "宿主 ShowRewardVideoAd 返回值" },
+        "msg": { "type": "string", "desc": "回调消息或错误摘要" }
+      }
     }
   }
 }

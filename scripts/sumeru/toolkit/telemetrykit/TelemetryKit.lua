@@ -202,4 +202,25 @@ function Kit.ShowRewardVideoAd(key,cb)
  return accepted,err
 end
 
+-- 广告异常与保底诊断（_ad_issue）：独立于 ad_view，绝不计入广告曝光或收入。
+-- 结算进入超时保底、保底用完、播放失败、未受理、玩家取消等非正常完播分支时由 AdKit 自动上报，无需等玩家手点按钮。
+---@param p {placement:string?,outcome:string?,granted:boolean?,aid_left:integer?,elapsed_ms:integer?,ret:string?,msg:string?}
+---@return boolean
+function Kit.AdIssue(p)
+ if not ga or type(p)~="table" then return false end
+ local outcome=tostring(p.outcome or "")
+ if outcome=="" then return false end
+ local msg=tostring(p.msg or "")
+ if #msg>120 then msg=msg:sub(1,120) end
+ return call("TrackEvent","ad_issue",{
+  placement=tostring(p.placement or ""),
+  outcome=outcome,
+  granted=p.granted==true,
+  aid_left=type(p.aid_left)=="number" and math.max(0,math.floor(p.aid_left)) or 0,
+  elapsed_ms=type(p.elapsed_ms)=="number" and math.max(-1,math.floor(p.elapsed_ms)) or -1,
+  ret=tostring(p.ret or ""),
+  msg=msg,
+ })==true
+end
+
 return Kit

@@ -39,24 +39,41 @@ ad:ShowRewardVideo(function(result, record)
 end, "gift")
 ```
 
-## 结算与反馈
+## 统一等待、保底结算与自动埋点
 
-`ShowRewardVideo(done, placement, onStart)` 为每次播放生成一个请求 ID。可选的 `onStart(record)` 在调用 SDK 前执行，`done(result, record)` 在解锁后执行。两个回调收到同一条记录，游戏可将它随存档保存。播放期间再点广告会返回 `false`。买卖、移动和切页等普通操作可以继续。
+`AdKit` 统一接管一次广告请求的全程等待、超时保底和诊断上报；对业务只暴露唯一的布尔结果 `granted`（`true` 发奖 / `false` 不发奖）：
 
-| 宿主结果 | 结局 | 处理 |
-| --- | --- | --- |
-| 首个及时回调为布尔值 `success=true` | `ok` | 结算一次，包括在 SDK 调用返回前已经收到的结果 |
-| SDK 明确返回 `embed manual close` | `incomplete` | 提示未看完，保留次数 |
-| 返回前台满 3 秒仍未收到有效期内的回调 | `timeout` | 结束请求，解锁广告按钮 |
-| 游戏始终在前台运行且宿主持续 60 秒无回应 | `no_response` | 结束请求，提示广告无回应 |
-| 未回调且 SDK 抛错，或受理值为 `false`、`nil`、其他异常值 | `rejected` | 当场结束，记录受理值与 SDK 错误 |
-| 宿主回调失败、或回调缺少布尔观看结果 | `fail` / `invalid` | 区分播放失败和结果格式错误，保留原始消息 |
+- **统一真实时间戳等待**：只维护一个基于 `Time:GetTimeSinceEpochMs()` 的绝对截止时间 `deadline = start + timeoutMs`（默认 `timeoutMs = 100000` 即 100 秒，可在 `AdKit.new({timeoutMs=...})` 修改；支持 `ResumeRewardVideo` 跨进程恢复原截止时间）。当帧同步回调立即收场，未回调进入统一等待。
+- **过了截止才回来，当场再看一眼**：玩家在广告里点去了别的游戏、回来已过 `timeoutMs`，从第一次发现过期起再等 `Request.LATE_GRACE_MS`（2 秒），平台排着队的回调这时候到就照常结算（看完就正常发奖），到不了才按超时走保底。冷启动接回的请求收不到旧进程的回调，直接超时。**广告一定当场了结，收场后再来的回调一律丢掉、绝不补发**：砍价、客人这类现场早就没了，补发只会出错。
+- **每日 3 次超时保底（`aidDaily = 3`）**：按真实自然日计算（可通过 `aidState = function() return save.adAid end` 接入存档持久化）。**只有等满超时未收到任何回调（`timeout`）才走保底**；收到失败回调（`fail`）、未受理（`rejected`）、提前关闭（`incomplete`）、主动取消（`cancelled`）一律按失败/未完成算，不发奖、不扣保底次数。
+- **不污染真实广告收入，且自动上报诊断埋点**：
+  - 超时保底走纯本地业务发奖，绝不调用 `GameAlgo.TrackAdPlacement` 上报 `ad_view`，保证 GameAlgo 广告收入严格按真实回调统计。
+  - 一旦进入超时保底（`timeout_aid`）、保底耗尽（`timeout_exhausted`）、失败（`fail`）、未受理（`rejected`）、取消（`cancelled`）等分支，`AdKit:Settle` **当场自动上报** GameAlgo `_ad_issue` 与宿主 TapDB `ad_error_feedback`，不再依赖玩家手点反馈按钮。
 
-框架用独立的引擎事件接收对象监听前后台、焦点、游戏输入和帧更新。离开后落到游戏上的首次输入也能确认返回。缺少生命周期通知的宿主以至少 5 秒停帧后的第一帧或回调推断返回。首次返回即按真实时间开始计时，重复通知沿用同一截止时间。观看期间正常的后台时间不计入三秒。请求结束后，重复或迟到的回调直接丢弃。
+| 宿主结果 | 结局 | 给业务 `granted` | 处理与玩家提示 |
+| --- | --- | --- | --- |
+| 首个及时回调为布尔值 `success=true` | `ok` | **`true`** | 正常发奖，不占保底 |
+| 等满 `timeoutMs` 未收到回调，且今日保底剩余 > 0 | `timeout` (`assisted=true`) | **`true`** | **扣 1 次保底并照常发奖**，弹窗告知“未收到广告结果，已为你保底结算，奖励照发（今日保底剩余 X/3 次）” |
+| 等满 `timeoutMs` 未收到回调，但今日保底已用完 | `timeout` (`assisted=false`) | **`false`** | 不发奖、保留点位次数，弹窗告知“今日 3 次保底已用完，本次不扣次数” |
+| 宿主回调 `success=false`（含 `embed manual close`、播放失败、不支持） | `incomplete` / `fail` | **`false`** | **算失败/未看完**，不发奖、不扣次数、不占保底 |
+| 未回调且 SDK 抛错，或受理值非 `true` | `rejected` | **`false`** | 当场结束，提示未能开播，不扣次数 |
+| 玩家点等待页「不等了」（`Cancel`） | `cancelled` | **`false`** | 当场结束，不发奖、不扣次数、不占保底；迟到回调一律丢弃 |
 
-`ad:ErrorDialog(record, text, context)` 返回确认面板参数 `{text, yes="发送反馈", no=false, onYes}`。把 `onYes` 绑定到关闭后的点击处理。一次请求最多发送一次，即使玩家重复点击或 SDK 离线也可立即继续游戏。反馈通过 Maker 宿主的 `sdk:LogEvent` 进入 TapDB，事件为 `ad_error_feedback`。按 `request_id` 查询广告位、策略、结局、受理值、SDK 错误与消息、回调数、发起到回调或结束的毫秒数、首次返回来源和返回后耗时。记录上的 `rewarded`、`spent` 由业务结算后填写。可选 `context` 接受 `game_version`、`placement_name`、`scene`、`game_day`、`summary`。宿主返回码 0 表示进入本地发送队列。
+## 等结果与取消
 
-底层策略接口 `Show(placement, callback)` 会原样返回受理值并逐次转发宿主回调，供 SDK 适配和诊断使用。游戏发奖使用上面的结算入口。
+等回调期间用 `ad:WaitInfo()`（`AdReward` 同名）给玩家显示简短状态、倒计时和满 2 秒后露出的「不等了」按钮：
+
+- 当前状态：`正在等广告平台回传，收到即发奖`
+- 超时说明（按 `AidLeft()` 自动切换）：有保底时显示 `超时未收到将保底发奖（今日剩 X 次）`，用完时显示 `今日保底已用完，超时不扣次数`。
+- 主动取消：等满 `Request.CANCEL_AFTER_MS`（2 秒）露出 `不等了`（`取消不扣次数，本次不发奖`），点击调 `ad:Cancel()`。
+
+```lua
+local info=ad:WaitInfo()                  -- AdReward 也有同名方法
+if info then
+    ShowWait(info.title, info.body, info.clock)
+    ShowCancel(info.cancel, info.hint)    -- cancel 为 nil 时先别露按钮
+end
+```
 
 ## 免广与次数：AdFree + AdReward
 
