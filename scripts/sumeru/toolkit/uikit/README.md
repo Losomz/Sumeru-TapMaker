@@ -289,3 +289,16 @@ local image=ImageBudget.Image(path,NVG_IMAGE_GENERATE_MIPMAPS) -- 按 (path,flag
 ```
 
 返回的句柄只在当帧用，别存进字段里下一帧再用：被释放后那个句柄就失效了。
+
+### 没下完的图
+
+边玩边下的项目里，图片文件还没下到本地时，`nvgCreateImage` 会拿引擎的白色占位建图。缓存把这张白图存住以后，真图下完也换不回来，只有等它被预算放掉再取才会好，所以表现为“退出再进时好时坏”。拾荒日记加载页等满 20 秒放行后，玩家种的菜就这样变成了白块。
+
+`ImageBudget` 建图前先问 `ImageBudget.backend.exists(path)`（默认 `cache:Exists`）：
+
+- 在本地：照常建图，并记下这条路径，以后不再查。
+- 不在本地：这帧返回 0（调用方本来就要跳过 `<=0` 的句柄），发一次 `cache:DownloadResource`。下载中再取不重复发；下完等 `SETTLE_FRAMES`（2 帧）再建；失败隔 `RETRY_FRAMES`（180 帧）再发。
+- 下载回调说成功、本地却还是查不到：不再拦，照旧建图，免得一直不画。
+- UI 库的 `ImageCache.Get` 也包了同样的检查。日志里会有 `[ImageBudget] 图还没下到本地，先不画、去下` 这一行（同一张只打前 3 次）。
+
+测试或本机模拟慢下载时，用 `ImageBudget.UseBackend({exists=...,download=...})` 换掉下载后端，传 `nil` 换回引擎的；`ImageBudget.Waiting(path)` 查一张图在不在等（loading / done / failed）。

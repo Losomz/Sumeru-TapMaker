@@ -5,6 +5,9 @@
 --   * 这几帧还在画的图一律不删：画面需要多少就占多少，预算只管“看过、但已经不在画面上的”。
 -- 项目自建的图片缓存改用 ImageBudget.Image(path,flags) 取图，同样记账、同样会被释放；拿到的句柄只在当帧用，别存起来。
 -- 日志：每 LOG_SECONDS 秒打一行 [ImageBudget] 现状（张数、MB、Lua 内存），释放时也打一行，方便从玩家反馈日志里看内存曲线。
+-- 边玩边下：文件还没下到本地时 nvgCreateImage 会拿引擎的白色占位建图，存进缓存后真图下完也换不回来（玩家看到白图）。
+--   所以建图前先问 B.backend.exists：不在本地就这帧返回 0（不画）、发下载，下完再建；下载失败隔 RETRY_FRAMES 帧再试。
+--   确认在本地的路径记下来，之后不再查。测试、本机模拟慢下载用 B.UseBackend 换掉 backend。
 local Cache=require("urhox-libs/UI/Core/ImageCache")
 local MB=1048576
 ---@class SumeruImageEntry
@@ -19,12 +22,36 @@ B.IDLE_FRAMES=120
 B.CHECK_FRAMES=30
 B.TRIM_TO=0.85
 B.LOG_SECONDS=300
+B.SETTLE_FRAMES=2   -- 下完等几帧再建图，让引擎先把占位换成真图
+B.RETRY_FRAMES=180  -- 下载失败后隔多少帧再试
+B.LOG_TRIES=3       -- 同一张图前几次下载打日志，再往后不打
+
+---@class SumeruImageBackend
+---@field exists fun(path:string):boolean 文件在不在本地（不触发下载）
+---@field download fun(path:string,onDone:fun(ok:boolean)) 下载一个文件，下完回调
+
+---@type SumeruImageBackend
+local REAL={
+ exists=function(path) return cache:Exists(path) end,
+ download=function(path,onDone) cache:DownloadResource(path,function(ok) onDone(ok==true) end) end,
+}
+---@type SumeruImageBackend
+B.backend=REAL
+
+---@class SumeruImageWait
+---@field state string loading 下载中 / done 下完 / failed 下载失败
+---@field at integer 进入这个状态的帧号
+---@field tries integer 第几次下载
 
 local installed,budget=false,160*MB
 ---@type table<string,SumeruImageEntry>
 local entries={}
 local total,count=0,0
 local lastCheck,lastLog=0,-1
+---@type table<string,SumeruImageWait>
+local waiting={}
+---@type table<string,boolean>
+local isLocal={}
 local rawGet,rawRelease,rawClear
 
 local function frame() return time and time:GetFrameNumber() or 0 end
@@ -58,6 +85,44 @@ local function log(tag)
  print(string.format("[ImageBudget] %s 图片 %d 张 %.1f MB（预算 %.0f MB）Lua %.1f MB",tag,count,total/MB,budget/MB,collectgarbage("count")/1024))
 end
 
+---@param path string
+---@param tries integer
+local function request(path,tries)
+ ---@type SumeruImageWait
+ local w={state="loading",at=frame(),tries=tries}
+ waiting[path]=w
+ if tries<=B.LOG_TRIES then print(string.format("[ImageBudget] 图还没下到本地，先不画、去下（第 %d 次）：%s",tries,path)) end
+ B.backend.download(path,function(ok)
+  if waiting[path]~=w then return end
+  w.state=ok and "done" or "failed";w.at=frame()
+  if not ok and tries<=B.LOG_TRIES then print("[ImageBudget] 下载失败，稍后再试："..path) end
+ end)
+end
+
+--- 文件在本地才能建图；不在就发下载（同一张只发一次，失败隔一会儿再发），返回 false
+---@param path string
+---@return boolean
+local function fileReady(path)
+ if isLocal[path] then return true end
+ local w=waiting[path] ---@type SumeruImageWait?
+ if w then
+  if w.state=="loading" then return false end
+  if frame()-w.at<(w.state=="done" and B.SETTLE_FRAMES or B.RETRY_FRAMES) then return false end
+ end
+ if B.backend.exists(path) then
+  isLocal[path]=true;waiting[path]=nil
+  return true
+ end
+ if w and w.state=="done" then
+  -- 说下完了、本地还是查不到（路径不归资源系统管之类）：不再拦，照旧建图
+  print("[ImageBudget] 下完了本地仍查不到，照旧建图："..path)
+  isLocal[path]=true;waiting[path]=nil
+  return true
+ end
+ request(path,(w and w.tries or 0)+1)
+ return false
+end
+
 --- 超预算时按最后使用帧从旧到新删，删到 TRIM_TO × 预算或删完空闲的图为止。返回删了几张、多少字节。
 ---@return integer,integer
 function B.Trim()
@@ -86,6 +151,7 @@ local function check()
 end
 
 --- 自建缓存取图：按 (path,flags) 缓存，计入预算，超了会被释放，下次取再加载。只在 NanoVG 绘制里、当帧使用返回的句柄。
+--- 文件还没下到本地时返回 0（这帧别画），下完以后再取就有了。
 ---@param path string?
 ---@param flags integer?
 ---@return integer
@@ -96,6 +162,7 @@ function B.Image(path,flags)
  local key=flags.."|"..path
  local e=entries[key]
  if not e then
+  if not fileReady(path) then return 0 end
   local handle=nvgCreateImage(vg,path,flags) or 0
   local bytes=0
   if handle>0 then
@@ -118,6 +185,7 @@ function B.Install(budgetMB)
  installed=true
  rawGet,rawRelease,rawClear=Cache.Get,Cache.Release,Cache.Clear
  Cache.Get=function(path)
+  if path and path~="" and not entries[path] and not fileReady(path) then return 0 end
   local handle=rawGet(path)
   if handle and handle>0 then
    local e=entries[path]
@@ -143,8 +211,27 @@ function B.Install(budgetMB)
  end
 end
 
---- 现状：张数、字节、预算字节
----@return {count:integer,bytes:integer,budget:integer}
-function B.Stats() return {count=count,bytes=total,budget=budget} end
+--- 换下载后端（测试、本机模拟慢下载）；不传换回引擎的。正在等的、确认在本地的记录一起清掉
+---@param backend SumeruImageBackend?
+function B.UseBackend(backend)
+ B.backend=backend or REAL
+ waiting,isLocal={},{}
+end
+
+--- 这张图在等下载吗：loading / done / failed，不在等返回 nil
+---@param path string
+---@return string?
+function B.Waiting(path)
+ local w=waiting[path] ---@type SumeruImageWait?
+ return w and w.state
+end
+
+--- 现状：张数、字节、预算字节、在等下载的张数
+---@return {count:integer,bytes:integer,budget:integer,waiting:integer}
+function B.Stats()
+ local n=0
+ for _ in pairs(waiting) do n=n+1 end
+ return {count=count,bytes=total,budget=budget,waiting=n}
+end
 
 return B

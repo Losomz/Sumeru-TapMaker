@@ -19,6 +19,7 @@
 | 广告返回后等很久，或看完后买卖按钮不能点 | 宿主结果缺失或迟到，游戏一直占着交互 | 用 `AdKit:ShowRewardVideo` 统一结算。回到游戏满三秒即结束，保留次数；等待期间只灰广告按钮。错误弹窗的「发送反馈」只上报本次诊断。见 [AdKit](toolkit/adkit/README.md#结算与反馈) |
 | 广告一会儿走 GameAlgo、一会儿走宿主，出了问题分不清是哪条 | 每次放广告都先问 GameAlgo 能不能代放，不能就改调宿主再补报，两条路杂在一个函数里 | AdKit 建的时候按顺序选一个策略（blocked / simulate / gamealgo / platform），之后只交给它，不再判断。要在 TelemetryKit.Init 之后建；全局只建一个 |
 | 玩久了先卡、再闪退（手机），Lua 内存却不涨 | UI 库 `ImageCache` 和项目自建的 nanovg 图片缓存看过就一直留着、从不释放；拾荒日记走遍全部地点和房子攒到 563 MB 显存 | **框架已处理**：`UIKit:Attach` 默认装 `ImageBudget`（160 MB），超了释放最久没画的图；项目自建的 nanovg 缓存改用 `ImageBudget.Image(path,flags)`。详见 [图片显存预算](toolkit/uikit/README.md#图片显存预算) |
+| 边玩边下的图偶尔一直是白的，退出再进时好时坏 | 文件还没下到本地时，`nvgCreateImage` 拿引擎的白色占位建了图，存进缓存后真图下完也换不回来；拾荒日记种的菜变白 | **框架已处理**：`ImageBudget` 建图前先问文件在不在本地，不在就这帧返回 0、发下载，下完再建；UI 库取图同样处理。详见 [没下完的图](toolkit/uikit/README.md#没下完的图) |
 | `time:GetTimeSinceEpochMs()` 报 error in function | `Time` 上的 `GetTimeSinceEpochMs` / `GetTimeSinceEpoch` / `GetSystemTime` 是静态函数，用实例 `time` 调类型对不上 | 用类名调：`Time:GetTimeSinceEpochMs()`（返回小数，取整再用） |
 
 ## 事件中心
