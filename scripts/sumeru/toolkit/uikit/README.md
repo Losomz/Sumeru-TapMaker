@@ -35,6 +35,8 @@ UIKit:Attach(app,metrics)
 | `componentRoot` | 不设 | 不设时未登记组件直接报错 |
 | `shellComponents` | `{}` | 按 Shell 名列出预加载组件 |
 | `toast` | 不设（默认样式） | 内置提示的底图、文字和样式覆盖；`false` 关闭内置提示，见 [通用提示 Toast](#通用提示-toast) |
+| `sliceSeams` | 开 | `false` 不装九宫格接缝修正，见 [九宫格内部出现细线](#九宫格内部出现细线) |
+| `imageBudget` | 160 | 图片显存预算（MB）；`false` 不装，见 [图片显存预算](#图片显存预算) |
 
 - 框架内置控件只有 `FrameworkButton`、`FrameworkToggle`、`FrameworkScrollView`。
 - `Configure` 必须在 `RegisterPanel` 之前调用；配置在 `Destroy` 后保留。
@@ -259,3 +261,31 @@ sheet.RenderSlicedImage=function(widget,nvg,...) nvgSave(nvg);nvgShapeAntiAlias(
 2. 确认当前窗口确实加载了修改后的代码。预览工具报告的会话可能与项目独立启动脚本的进程不同，应核对实际进程和日志。
 3. 保持图片和布局一致，对照默认绘制、局部关闭抗锯齿、整图绘制；读取引擎截图，必要时比较接缝像素。静态图片拼接不能证明运行时已经修复。
 4. 保留验证有效的最小修复，恢复全局绘制状态，按项目约定清理临时测试产物。没有画面证据时明确标记尚未确认。
+
+## 图片显存预算
+
+### 现象和原因
+
+UI 库的 `ImageCache` 按路径缓存 nanovg 图片，只建不删；项目自己用 `nvgCreateImage` 建的缓存通常也一样。场景背景、房子面板一张就是几 MB，玩得越久、去过的地方越多，显存越大，手机上先卡、再被系统杀掉，而 Lua 内存一直很平，很难从日志看出来。拾荒日记走遍 137 个房间和 7 套房子，攒到 491 张、563 MB，一张没放。
+
+### 默认处理：UIKit 挂接时统一装上（ImageBudget）
+
+`UIKit:Attach` 默认调用 `ImageBudget.Install(160)`：
+
+- 包住 `ImageCache.Get`，每次取图记下这一帧用过它。UI 控件每帧按路径取图、不留句柄，释放后下次取会自动重新加载。
+- 每 30 帧看一次：总量超过预算，就把最久没画过、且至少 120 帧没用过的图删掉，删到预算的 85%。还在画面上的图一律不删，画面需要多少就占多少。
+- 每 5 分钟往日志打一行 `[ImageBudget] 现状 图片 N 张 X MB（预算 160 MB）Lua Y MB`，释放时也打一行，玩家反馈日志里能直接看到内存曲线。
+- 代价：回到很久没去的地方，那几张图要重新读一次。
+
+预算在 `UIKit:Configure({imageBudget=200})` 里改，`false` 不装。
+
+### 项目自建的 nanovg 图片缓存
+
+自己用 `nvgCreateImage` 按路径缓存的，改成每次画的时候取：
+
+```lua
+local ImageBudget=require("sumeru.toolkit.uikit.ImageBudget")
+local image=ImageBudget.Image(path,NVG_IMAGE_GENERATE_MIPMAPS) -- 按 (path,flags) 缓存，计入预算
+```
+
+返回的句柄只在当帧用，别存进字段里下一帧再用：被释放后那个句柄就失效了。

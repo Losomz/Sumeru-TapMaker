@@ -11,6 +11,7 @@ local Components=require("sumeru.toolkit.uikit.ComponentRegistry")
 local PanelInstance=require("sumeru.toolkit.uikit.PanelInstance")
 local Toast=require("sumeru.toolkit.uikit.toast.Toast")
 local SliceSeams=require("sumeru.toolkit.uikit.SliceSeams")
+local ImageBudget=require("sumeru.toolkit.uikit.ImageBudget")
 ---@class SumeruUIKitConfig
 ---@field host fun(app:table):string
 ---@field allows fun(def:SumeruPanelDefinition,app:table):boolean
@@ -19,6 +20,7 @@ local SliceSeams=require("sumeru.toolkit.uikit.SliceSeams")
 ---@field shellComponents table<string,string[]>
 ---@field toast SumeruToastConfig|false|nil 内置提示的皮肤与样式覆盖；false 关闭内置提示
 ---@field sliceSeams boolean|nil 九宫格接缝修正（默认开，false 不装）：切片绘制时局部关几何抗锯齿，见 SliceSeams
+---@field imageBudget number|false|nil 图片显存预算 MB（默认 160，false 不装）：看过但已不在画面上的图超预算就释放，见 ImageBudget
 
 ---@class SumeruPanelStackEntry
 ---@field key string
@@ -52,17 +54,18 @@ local function reset()
 end
 -- 注入业务配置：host(app) 返回宿主 Shell 名，allows(def,app) 判断面板是否允许出现，
 -- panelRoot 为面板约定根路径，componentRoot 为未登记组件的查找根路径，shellComponents 为各 Shell 预加载组件，
--- toast 为内置提示的底图、文字与样式覆盖（false 关闭），sliceSeams=false 不装九宫格接缝修正。需在 RegisterPanel 之前调用，未传字段保持原值。
+-- toast 为内置提示的底图、文字与样式覆盖（false 关闭），sliceSeams=false 不装九宫格接缝修正，imageBudget 为图片显存预算 MB（false 不装）。需在 RegisterPanel 之前调用，未传字段保持原值。
 function Kit:Configure(opts)
  copy(opts,self.config_)
  self.registry_:SetRoot(self.config_.panelRoot)
  Components:SetRoot(self.config_.componentRoot)
  self:MarkStructureDirty()
 end
--- 挂接 App 和自适应测量函数；内置提示未关闭时注册在 overlay 宿主的 Toast 层；默认装上九宫格接缝修正。
+-- 挂接 App 和自适应测量函数；内置提示未关闭时注册在 overlay 宿主的 Toast 层；默认装上九宫格接缝修正和图片显存预算。
 function Kit:Attach(app,metrics)
  self.app_=app;self.metrics_=metrics
  if self.config_.sliceSeams~=false then SliceSeams.Install() end
+ if self.config_.imageBudget~=false then ImageBudget.Install(self.config_.imageBudget --[[@as number?]]) end
  if self.config_.toast~=false and not self.panels_[Toast.KEY] then
   self:RegisterPanel(Toast.KEY,{shell="overlay",owner="global",layer=self.Layers.Toast,template=Toast.TEMPLATE,controller=Toast.CONTROLLER,
    visible=function(_,kit) return kit:HasNotice() end})
