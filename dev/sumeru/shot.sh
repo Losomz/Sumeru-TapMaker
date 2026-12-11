@@ -20,12 +20,13 @@ timeout 150 "$EXE" "dev/shot-$SCENE.lua" "-tapcode_dir=$ROOT" -sumeru_dev -tool_
  -validate "-validate-frames=$((FRAME+30))" -validate-timeout=120 -validate-spike-threshold=2000 \
  "-validate-output=$OUT/$SCENE.json" ${SHOT_ARGS:-} > "$OUT/$SCENE.log" 2>&1
 node -e '
-const fs=require("fs");const [png,json]=process.argv.slice(1);
+const fs=require("fs");const [png,json,log]=process.argv.slice(1);
 console.log(fs.existsSync(png)?"png: "+png+" ("+fs.statSync(png).size+" bytes)":"png: MISSING");
 if(!fs.existsSync(json)){console.log("report: MISSING");process.exit(1)}
 const r=JSON.parse(fs.readFileSync(json,"utf8"));const noise=["[ShaderError]","Frame time spike","Could not initialize audio"];
 let bad=0;for(const [ph,v] of Object.entries(r.phases||{}))for(const e of v.errors||[]){if(noise.some(n=>e.message.includes(n)))continue;bad++;console.log(" ["+ph+"/"+e.category+"] f"+e.frame+": "+e.message.slice(0,600))}
 if((r.missing_resources||[]).length){bad++;console.log(" missing:",r.missing_resources)}
+if(log&&fs.existsSync(log)){const seen=new Set();for(const line of fs.readFileSync(log,"utf8").split(/\r?\n/)){if(/UI color .* drawn magenta until fixed/.test(line)&&!seen.has(line)){seen.add(line);bad++;console.log(" [ui-color] "+line.slice(0,600))}}}
 console.log("frames="+r.frames_completed+" result="+r.result+(bad?" -> 有问题":" -> 无脚本错误"));
-' "$OUT/$SCENE.png" "$OUT/$SCENE.json"
-grep -a "\[UI\]\|\[App\]\|stack traceback\|ERROR" "$OUT/$SCENE.log" | head -20
+' "$OUT/$SCENE.png" "$OUT/$SCENE.json" "$OUT/$SCENE.log"
+grep -a "\[UI\]\|\[App\]\|stack traceback\|ERROR\|UI color .* drawn magenta" "$OUT/$SCENE.log" | head -20

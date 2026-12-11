@@ -21,6 +21,7 @@
 | 玩久了先卡、再闪退（手机），Lua 内存却不涨 | UI 库 `ImageCache` 和项目自建的 nanovg 图片缓存看过就一直留着、从不释放；拾荒日记走遍全部地点和房子攒到 563 MB 显存 | **框架已处理**：`UIKit:Attach` 默认装 `ImageBudget`（160 MB），超了释放最久没画的图；项目自建的 nanovg 缓存改用 `ImageBudget.Image(path,flags)`。详见 [图片显存预算](toolkit/uikit/README.md#图片显存预算) |
 | 边玩边下的图偶尔一直是白的，退出再进时好时坏 | 文件还没下到本地时，`nvgCreateImage` 拿引擎的白色占位建了图，存进缓存后真图下完也换不回来；拾荒日记种的菜变白 | **框架已处理**：`ImageBudget` 建图前先问文件在不在本地，不在就这帧返回 0、发下载，下完再建；UI 库取图同样处理。详见 [没下完的图](toolkit/uikit/README.md#没下完的图) |
 | `time:GetTimeSinceEpochMs()` 报 error in function | `Time` 上的 `GetTimeSinceEpochMs` / `GetTimeSinceEpoch` / `GetSystemTime` 是静态函数，用实例 `time` 调类型对不上 | 用类名调：`Time:GetTimeSinceEpochMs()`（返回小数，取整再用） |
+| 没发新包的游戏突然首帧全黑，日志每帧刷 `UI color <控件>.color = "..." ... drawn magenta until fixed` 后在 `Render` 报 `attempt to concatenate a table value` | `urhox-libs` 在线热更后，会在 `Widget.Init` 里对所有控件（含 `Widget:Extend` 子类）校验 `color` / `*Color`：非合法颜色串或主题色名会被覆写成洋红 RGBA 表；自定义控件若把该字段当字符串拼接（如老街铁匠铺 1.0.32 的 `ForgeBar.color = "gold"`），会在 `Render` 中抛错并中断 `UI.Render` 导致整屏黑 | 自定义控件的非颜色字符串属性**不要叫 `color` 或 `*Color`**，改用 `tone` / `variant` 等名；如需兼容旧写法，必须在 `Widget.Init(self, props)` 之前取出并置 `props.color = nil`。`dev/sumeru/ui-check.ps1` 与 `shot.sh` 已自动检查 |
 
 ## 事件中心
 

@@ -45,6 +45,8 @@ UIKit:Attach(app,metrics)
 
 项目需要为所有 JSON 控件注入统一外观时，可调用 `require("sumeru.toolkit.uikit.Json").SetWidgetInitializer(fn)`。回调接收 Widget，在每次加载模板时遍历执行，包含动态条目的控件；不设置时保持默认行为。业务布局仍保存在 JSON 中。
 
+> **自定义 `Widget:Extend` 控件属性约束**：`urhox-libs` 会在 `Widget.Init` 里校验并覆写所有控件上的 `color` / `*Color` 字符串属性（非合法颜色或主题色名会被改成洋红 RGBA 表）。自定义控件传递皮肤/样式名（如 `"gold"`、`"green"`）时请改用 `tone`、`variant` 等非 `*Color` 属性名；如需兼容旧属性，必须在调用 `Widget.Init(self, props)` 前取出并清空 `props.color`。`dev/sumeru/ui-check.ps1` 会静态检查 `.ui.json`，`shot.sh` 会拦截运行日志里的洋红告警。
+
 ## 面板栈
 
 页面、弹窗、小弹窗都是面板，区别只在登记时的几个字段。没写 `visible` 的面板都放在框架的一份有序列表里，从底到顶就是画面顺序。项目不要自己再记一份页面或弹窗列表。
