@@ -78,26 +78,17 @@ end
 ---@param pref integer
 ---@return IsoPose?
 local function topSpot(board, key, def, ids, pref)
-    local step = Grid.TOP
     for _, id in ipairs(ids) do
         local host = board.items[id]
         if host and host.def.top and host.pose.on == "floor" then
-            local hw, hd = Orient.Size(assert(host.def.w), assert(host.def.d), host.pose.turn)
             ---@type { pose: IsoPose, rank: number[] }[]
             local candidates = {}
             for i, turn in ipairs(def.turns) do
-                local cw, cd = Orient.Size(assert(def.w), assert(def.d), turn)
-                local x0 = math.ceil((-hw / 2 + cw / 2) / step - EPS)
-                local x1 = math.floor((hw / 2 - cw / 2) / step + EPS)
-                local z0 = math.ceil((-hd / 2 + cd / 2) / step - EPS)
-                local z1 = math.floor((hd / 2 - cd / 2) / step + EPS)
-                for kz = z0, z1 do
-                    for kx = x0, x1 do
-                        candidates[#candidates + 1] = {
-                            pose = { on = "top", host = id, x = kx * step, y = 0, z = kz * step, turn = turn },
-                            rank = { turn == pref and 0 or 1, kz, kx, i },
-                        }
-                    end
+                for _, s in ipairs(Place.TopSpots(host.def, host.pose.turn, def, turn)) do
+                    candidates[#candidates + 1] = {
+                        pose = { on = "top", host = id, x = s.x, y = 0, z = s.z, turn = turn },
+                        rank = { turn == pref and 0 or 1, s.z, s.x, i },
+                    }
                 end
             end
             table.sort(candidates, function(a, b) return before(a.rank, b.rank) end)

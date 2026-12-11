@@ -6,24 +6,28 @@
 -- 项目自建的图片缓存改用 ImageBudget.Image(path,flags) 取图，同样记账、同样会被释放；拿到的句柄只在当帧用，别存起来。
 -- 日志：每 LOG_SECONDS 秒打一行 [ImageBudget] 现状（张数、MB、Lua 内存），释放时也打一行，方便从玩家反馈日志里看内存曲线。
 -- 边玩边下：文件还没下到本地时 nvgCreateImage 会拿引擎的白色占位建图，存进缓存后真图下完也换不回来（玩家看到白图）。
---   所以建图前先问 B.backend.exists：不在本地就这帧返回 0（不画）、发下载，下完再建；下载失败隔 RETRY_FRAMES 帧再试。
---   确认在本地的路径记下来，之后不再查。测试、本机模拟慢下载用 B.UseBackend 换掉 backend。
+--   所以建图前先问 B.backend.exists：不在本地就这帧返回 0（不画）、发下载，等真正落盘后再建；下载失败隔 RETRY_FRAMES 帧再试。
+--   UI 库 ImageCache 与自建 ImageBudget.Image 统一收口到同一张句柄表：同一路径在标准采样下复用唯一句柄，避免双 flags 槽位冲突。
+--   测试、本机模拟慢下载用 B.UseBackend 换掉 backend。
 local Cache=require("urhox-libs/UI/Core/ImageCache")
 local MB=1048576
+local MIP=NVG_IMAGE_GENERATE_MIPMAPS or 1
 ---@class SumeruImageEntry
 ---@field key string
 ---@field path string
+---@field flags integer
 ---@field handle integer
+---@field width integer
+---@field height integer
 ---@field bytes integer
 ---@field used integer 最后一次取图的帧号
----@field own boolean 自建缓存（ImageBudget.Image）的图；否则是 UI 库 ImageCache 的
 local B={}
 B.IDLE_FRAMES=120
 B.CHECK_FRAMES=30
 B.TRIM_TO=0.85
 B.LOG_SECONDS=300
-B.SETTLE_FRAMES=2   -- 下完等几帧再建图，让引擎先把占位换成真图
-B.RETRY_FRAMES=180  -- 下载失败后隔多少帧再试
+B.SETTLE_FRAMES=2   -- 下完等几帧再建图，让文件系统与引擎索引先稳定
+B.RETRY_FRAMES=180  -- 下载失败或回调后迟迟未落盘时，隔多少帧再试
 B.LOG_TRIES=3       -- 同一张图前几次下载打日志，再往后不打
 
 ---@class SumeruImageBackend
@@ -52,33 +56,31 @@ local lastCheck,lastLog=0,-1
 local waiting={}
 ---@type table<string,boolean>
 local isLocal={}
-local rawGet,rawRelease,rawClear
+local rawRelease,rawClear
+local created, evicted = 0, 0
 
 local function frame() return time and time:GetFrameNumber() or 0 end
 local function seconds() return time and time:GetElapsedTime() or 0 end
 
-local function add(key,path,handle,bytes,own)
- local old=entries[key]
+local function add(path,flags,handle,width,height,bytes)
+ created = created + 1
+ local old=entries[path]
  if old then total=total-old.bytes else count=count+1 end
- local e={key=key,path=path,handle=handle,bytes=bytes,used=frame(),own=own}
- entries[key]=e;total=total+bytes
+ local e={key=path,path=path,flags=flags,handle=handle,width=width,height=height,bytes=bytes,used=frame()}
+ entries[path]=e;total=total+bytes
  return e
 end
 
-local function drop(key)
- local e=entries[key];if not e then return end
- entries[key]=nil;total=total-e.bytes;count=count-1
+local function drop(path)
+ local e=entries[path];if not e then return end
+ entries[path]=nil;total=total-e.bytes;count=count-1
 end
 
 ---@param e SumeruImageEntry
 local function release(e)
- drop(e.key)
- if e.own then
-  local vg=Cache.GetContext()
-  if vg and e.handle>0 then nvgDeleteImage(vg,e.handle) end
- else
-  rawRelease(e.path)
- end
+ drop(e.path)
+ local vg=Cache.GetContext()
+ if vg and e.handle>0 then nvgDeleteImage(vg,e.handle) end
 end
 
 local function log(tag)
@@ -91,15 +93,16 @@ local function request(path,tries)
  ---@type SumeruImageWait
  local w={state="loading",at=frame(),tries=tries}
  waiting[path]=w
- if tries<=B.LOG_TRIES then print(string.format("[ImageBudget] 图还没下到本地，先不画、去下（第 %d 次）：%s",tries,path)) end
+ local logAttempt = tries<=B.LOG_TRIES
+ if logAttempt then print(string.format("[ImageBudget] 图还没下到本地，先不画、去下（第 %d 次）：%s",tries,path)) end
  B.backend.download(path,function(ok)
   if waiting[path]~=w then return end
   w.state=ok and "done" or "failed";w.at=frame()
-  if not ok and tries<=B.LOG_TRIES then print("[ImageBudget] 下载失败，稍后再试："..path) end
+  if logAttempt and not ok then print("[ImageBudget] 下载失败，稍后再试："..path) end
  end)
 end
 
---- 文件在本地才能建图；不在就发下载（同一张只发一次，失败隔一会儿再发），返回 false
+--- 文件真正在本地落盘后才允许建图；不在就发下载（同一张只发一次，失败隔一会儿再发），返回 false
 ---@param path string
 ---@return boolean
 local function fileReady(path)
@@ -107,18 +110,15 @@ local function fileReady(path)
  local w=waiting[path] ---@type SumeruImageWait?
  if w then
   if w.state=="loading" then return false end
-  if frame()-w.at<(w.state=="done" and B.SETTLE_FRAMES or B.RETRY_FRAMES) then return false end
+  if w.state=="failed" and frame()-w.at<B.RETRY_FRAMES then return false end
+  if w.state=="done" and frame()-w.at<B.SETTLE_FRAMES then return false end
  end
  if B.backend.exists(path) then
   isLocal[path]=true;waiting[path]=nil
   return true
  end
- if w and w.state=="done" then
-  -- 说下完了、本地还是查不到（路径不归资源系统管之类）：不再拦，照旧建图
-  print("[ImageBudget] 下完了本地仍查不到，照旧建图："..path)
-  isLocal[path]=true;waiting[path]=nil
-  return true
- end
+ -- 下载回调早于文件系统 exists 可见时继续按帧等落盘，绝不提前调 nvgCreateImage 建出白色占位图；超时未落盘则重下
+ if w and w.state=="done" and frame()-w.at<B.RETRY_FRAMES then return false end
  request(path,(w and w.tries or 0)+1)
  return false
 end
@@ -136,6 +136,7 @@ function B.Trim()
   if total<=goal then break end
   release(e);n=n+1;bytes=bytes+e.bytes
  end
+ evicted = evicted + n
  if n>0 then log(string.format("释放 %d 张 %.1f MB，现在",n,bytes/MB)) end
  return n,bytes
 end
@@ -150,8 +151,8 @@ local function check()
  B.Trim()
 end
 
---- 自建缓存取图：按 (path,flags) 缓存，计入预算，超了会被释放，下次取再加载。只在 NanoVG 绘制里、当帧使用返回的句柄。
---- 文件还没下到本地时返回 0（这帧别画），下完以后再取就有了。
+--- 统一纹理缓存取图：同一 path 全局只维护唯一句柄（引擎底层按路径复用无引用计数句柄，多槽并存会在单侧释放时把在用句柄变成白块）。
+--- 只在 NanoVG 绘制里、当帧使用返回的句柄；文件还没下到本地时返回 0（这帧别画），落盘以后再取就有了。
 ---@param path string?
 ---@param flags integer?
 ---@return integer
@@ -159,55 +160,70 @@ function B.Image(path,flags)
  if not path or path=="" then return 0 end
  local vg=Cache.GetContext();if not vg then return 0 end
  flags=flags or 0
- local key=flags.."|"..path
- local e=entries[key]
+ local e=entries[path]
+ -- 先前由 UI 按 flags=0 建过图、随后舞台需要带 mipmap（或显式扩展 flags）时，先删旧句柄再按新 flags 重建唯一句柄
+ if e and (flags&~e.flags)~=0 then
+  release(e)
+  e=nil
+ end
  if not e then
   if not fileReady(path) then return 0 end
   local handle=nvgCreateImage(vg,path,flags) or 0
-  local bytes=0
-  if handle>0 then
-   local w,h=nvgImageSize(vg,handle)
-   bytes=(w or 0)*(h or 0)*4
-   if (flags&NVG_IMAGE_GENERATE_MIPMAPS)~=0 then bytes=bytes*4//3 end
+  local w,h=0,0
+  if handle>0 then w,h=nvgImageSize(vg,handle) end
+  if handle<=0 or (w or 0)<=0 or (h or 0)<=0 then
+   if handle>0 then nvgDeleteImage(vg,handle) end
+   return 0
   end
-  e=add(key,path,handle,bytes,true)
+  local bytes=w*h*4
+  if (flags&MIP)~=0 then bytes=bytes*4//3 end
+  e=add(path,flags,handle,w,h,bytes)
  end
  e.used=frame()
  if installed then check() end
  return e.handle
 end
 
---- 包住 UI 库的 ImageCache（Get / Release / Clear），开始按预算管理。可重复调用，只改预算。
+--- 包住 UI 库的 ImageCache（Get / GetSize / IsLoaded / Release / Clear），与 B.Image 统一收口到同一张表按预算管理。可重复调用，只改预算。
 ---@param budgetMB number? 默认 160
 function B.Install(budgetMB)
  budget=(budgetMB or 160)*MB
  if installed then return end
  installed=true
- rawGet,rawRelease,rawClear=Cache.Get,Cache.Release,Cache.Clear
+ rawRelease,rawClear=Cache.Release,Cache.Clear
  Cache.Get=function(path)
-  if path and path~="" and not entries[path] and not fileReady(path) then return 0 end
-  local handle=rawGet(path)
-  if handle and handle>0 then
-   local e=entries[path]
-   if not e or e.handle~=handle then
-    local w,h=Cache.GetSize(path)
-    e=add(path,path,handle,(w or 0)*(h or 0)*4,false)
-   end
-   e.used=frame()
-   check()
-  end
-  return handle
+  return B.Image(path,0)
  end
- Cache.Release=function(path) drop(path);rawRelease(path) end
- -- UI 关闭时清空整个 nanovg 上下文：自建的图跟着作废，账一起清
+ Cache.GetSize=function(path)
+  local e=path and entries[path] or nil
+  if not e then return 0,0 end
+  local vg=Cache.GetContext()
+  if vg and e.handle>0 then
+   local w,h=nvgImageSize(vg,e.handle)
+   if w and w>0 and h and h>0 then e.width,e.height=w,h end
+  end
+  return e.width,e.height
+ end
+ Cache.IsLoaded=function(path)
+  local e=path and entries[path] or nil
+  return e~=nil and e.handle>0
+ end
+ Cache.Release=function(path)
+  if not path or path=="" then return end
+  local e=entries[path]
+  if e then release(e) end
+  if rawRelease then rawRelease(path) end
+ end
+ -- UI 关闭时清空整个 nanovg 上下文：统一释放全部句柄并清账
  Cache.Clear=function()
   local vg=Cache.GetContext()
-  for key,e in pairs(entries) do
-   if e.own and vg and e.handle>0 then nvgDeleteImage(vg,e.handle) end
-   entries[key]=nil
+  for path,e in pairs(entries) do
+   if vg and e.handle>0 then nvgDeleteImage(vg,e.handle) end
+   entries[path]=nil
   end
   total,count=0,0
-  rawClear()
+  waiting,isLocal={},{}
+  if rawClear then rawClear() end
  end
 end
 
@@ -218,20 +234,20 @@ function B.UseBackend(backend)
  waiting,isLocal={},{}
 end
 
---- 这张图在等下载吗：loading / done / failed，不在等返回 nil
+--- 正在等待的阶段：loading / done / failed。就绪时返回 nil。
 ---@param path string
 ---@return string?
 function B.Waiting(path)
  local w=waiting[path] ---@type SumeruImageWait?
- return w and w.state
+ return w and w.state or nil
 end
 
 --- 现状：张数、字节、预算字节、在等下载的张数
----@return {count:integer,bytes:integer,budget:integer,waiting:integer}
+---@return {count:integer,bytes:integer,budget:integer,waiting:integer,created:integer,evicted:integer}
 function B.Stats()
  local n=0
  for _ in pairs(waiting) do n=n+1 end
- return {count=count,bytes=total,budget=budget,waiting=n}
+ return {count=count,bytes=total,budget=budget,waiting=n,created=created,evicted=evicted}
 end
 
 return B

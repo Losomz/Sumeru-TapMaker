@@ -52,7 +52,7 @@ Iso.Proj.Set({ a = 64, b = 32, h = 80 })  -- 像素画布：地面 2:1 菱形、
 | 模块 | 干什么 |
 |---|---|
 | `Proj` | 投影：`Project` 世界→画布、`Ground` 画布→地面、`OnWall` 画布→墙面、`Axes` 六边形三轴 |
-| `Occlusion` | `Sort(items)` 排画的顺序；`Relation`、`Overlap`、`Covers`（点在不在投影里）、`Intersect`（撞没撞） |
+| `Occlusion` | `Sort(items)` 排画的顺序；有东西在动时 `Sort(items, moving)` 多给一份 graph，之后每帧 `UpdateMoving(graph, order)` 只重算动的那几件；`Relation`、`Overlap`、`Covers`（点在不在投影里）、`Intersect`（撞没撞） |
 | `Space` | `Build(data)` 用结构数据（面板、支撑面、院子、墙、视角）建出能摆东西的格子；`HitsPanel` |
 | `Place` | `New(space)` 建一块板子；`Check` 只问不改，`Put`、`Move`、`Turn` 改板子；`Why(id)` 出文案，`Place.WHY` 可以整表换 |
 | `Arrange` | `All(board, list, opts)` 按房间优先级自动摆，只走 `Place.Check` |

@@ -287,8 +287,10 @@ UI 库的 `ImageCache` 按路径缓存 nanovg 图片，只建不删；项目自�
 
 ```lua
 local ImageBudget=require("sumeru.toolkit.uikit.ImageBudget")
-local image=ImageBudget.Image(path,NVG_IMAGE_GENERATE_MIPMAPS) -- 按 (path,flags) 缓存，计入预算
+local image=ImageBudget.Image(path,NVG_IMAGE_GENERATE_MIPMAPS) -- 按 path 缓存，计入预算
 ```
+
+同一张图全局只有一个句柄，UI 库的 `ImageCache` 也从这张表取。引擎按路径复用句柄又不数引用，以前同一张图按不同 flags 建两份，放掉一份、另一份就变白块；现在要的 flags 多了就删旧的重建一份。
 
 返回的句柄只在当帧用，别存进字段里下一帧再用：被释放后那个句柄就失效了。
 
@@ -300,7 +302,7 @@ local image=ImageBudget.Image(path,NVG_IMAGE_GENERATE_MIPMAPS) -- 按 (path,flag
 
 - 在本地：照常建图，并记下这条路径，以后不再查。
 - 不在本地：这帧返回 0（调用方本来就要跳过 `<=0` 的句柄），发一次 `cache:DownloadResource`。下载中再取不重复发；下完等 `SETTLE_FRAMES`（2 帧）再建；失败隔 `RETRY_FRAMES`（180 帧）再发。
-- 下载回调说成功、本地却还是查不到：不再拦，照旧建图，免得一直不画。
+- 下载回调说成功、本地却还查不到：继续等落盘，等满 `RETRY_FRAMES` 还没有就重下，不拿占位图建。
 - UI 库的 `ImageCache.Get` 也包了同样的检查。日志里会有 `[ImageBudget] 图还没下到本地，先不画、去下` 这一行（同一张只打前 3 次）。
 
 测试或本机模拟慢下载时，用 `ImageBudget.UseBackend({exists=...,download=...})` 换掉下载后端，传 `nil` 换回引擎的；`ImageBudget.Waiting(path)` 查一张图在不在等（loading / done / failed）。

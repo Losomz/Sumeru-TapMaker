@@ -17,6 +17,14 @@ local Occlusion = {}
 ---@field rank number 分不出前后时的先后，小的先画
 ---@field contactKind "panel"|"placed"|nil 非支撑结构面板，或摆放时允许轻蹭面板的道具
 
+---@class IsoMotionGraph
+---@field items IsoDrawable[]
+---@field moving table<IsoDrawable, {boxes: IsoBox[]}>
+---@field pairs {a: IsoDrawable, b: IsoDrawable, last: integer?}[]
+---@field behind table<IsoDrawable, table<IsoDrawable, boolean>>
+---@field projections table<IsoBox, IsoHex>
+---@field exacts table<IsoBox, IsoHex>
+
 local TOUCH = 0.02 -- 判重叠前每个方块往里收这么多：墙脚压着地板边那几厘米不算重叠
 local EPS = 1e-4
 local DEPTH_AXES = { 1, 3, 2 }
@@ -127,37 +135,8 @@ function Occlusion.Intersect(a, b)
     return true
 end
 
--- 被挡的先画：每次从“挡它的都画完了”的里面挑 rank 最小的；绕成圈时按 rank 拆。
----@param items IsoDrawable[]
----@return IsoDrawable[]
-function Occlusion.Sort(items)
-    ---@type table<IsoDrawable, table<IsoDrawable, boolean>>
-    local behind = {}
-    ---@type table<IsoBox, IsoHex>
-    local projections = {}
-    ---@type table<IsoBox, IsoHex>
-    local exacts = {}
-    for _, item in ipairs(items) do
-        behind[item] = {}
-        for _, box in ipairs(item.boxes) do
-            if not projections[box] then projections[box] = projectBox(box, TOUCH) end
-            if item.contactKind == "placed" and not exacts[box] then exacts[box] = projectBox(box, 0) end
-        end
-    end
-    for i = 1, #items do
-        local a = items[i]
-        for j = i + 1, #items do
-            local b = items[j]
-            local panelGraze = (a.contactKind == "panel" and b.contactKind == "placed")
-                or (a.contactKind == "placed" and b.contactKind == "panel")
-            local exact = a.contactKind == "placed" and b.contactKind == "placed"
-            local r = Occlusion.Relation(a.boxes, b.boxes, panelGraze, exact and exacts or projections, exact)
-            if r ~= nil then
-                if r == 0 then r = a.rank > b.rank and 1 or -1 end
-                if r > 0 then behind[a][b] = true else behind[b][a] = true end
-            end
-        end
-    end
+-- 被挡的先画。同 rank 和成环时沿用原始输入顺序。
+local function drawOrder(items, behind)
     ---@type IsoDrawable[]
     local order = {}
     ---@type table<IsoDrawable, boolean>
@@ -184,6 +163,80 @@ function Occlusion.Sort(items)
         order[#order + 1] = chosen
         left[chosen] = nil
     end
+    return order
+end
+
+local function projectItem(item, projections, exacts)
+    for _, box in ipairs(item.boxes) do
+        projections[box] = projectBox(box, TOUCH)
+        if item.contactKind == "placed" then exacts[box] = projectBox(box, 0) end
+    end
+end
+
+local function relation(a, b, projections, exacts)
+    local graze = (a.contactKind == "panel" and b.contactKind == "placed")
+        or (a.contactKind == "placed" and b.contactKind == "panel")
+    local exact = a.contactKind == "placed" and b.contactKind == "placed"
+    local r = Occlusion.Relation(a.boxes, b.boxes, graze, exact and exacts or projections, exact)
+    if r == 0 then return a.rank > b.rank and 1 or -1 end
+    return r
+end
+
+---@param items IsoDrawable[]
+---@param moving table<IsoDrawable, {boxes: IsoBox[]}>? 绘制对象对应提供实时方块的位置源。
+---@return IsoDrawable[]
+---@return IsoMotionGraph?
+function Occlusion.Sort(items, moving)
+    local behind, projections, exacts = {}, {}, {}
+    local tracked = moving and {} or nil
+    if moving then
+        -- 动态对象可能替换而非改写方块，旧投影应随方块一同释放。
+        setmetatable(projections, {__mode="k"})
+        setmetatable(exacts, {__mode="k"})
+    end
+    for _, item in ipairs(items) do
+        behind[item] = {}
+        projectItem(item, projections, exacts)
+    end
+    for i, a in ipairs(items) do
+        for j = i + 1, #items do
+            local b = items[j]
+            local r = relation(a, b, projections, exacts)
+            if r == 1 then behind[a][b] = true elseif r == -1 then behind[b][a] = true end
+            if tracked and (moving[a] or moving[b]) then
+                tracked[#tracked+1] = {a=a, b=b, last=r}
+            end
+        end
+    end
+    local order = drawOrder(items, behind)
+    if not tracked then return order end
+    ---@cast moving -nil
+    ---@type IsoMotionGraph
+    local graph = {items=items, moving=moving, pairs=tracked, behind=behind, projections=projections, exacts=exacts}
+    return order, graph
+end
+
+--- 场景结构不变时，只重算含移动对象的那部分关系。关系全相同可沿用上一帧顺序。
+---@param graph IsoMotionGraph
+---@param order IsoDrawable[]
+---@return IsoDrawable[]
+function Occlusion.UpdateMoving(graph, order)
+    for item, source in pairs(graph.moving) do
+        item.boxes = source.boxes
+        projectItem(item, graph.projections, graph.exacts)
+    end
+    local changed = false
+    for _, pair in ipairs(graph.pairs) do
+        local a, b = pair.a, pair.b
+        local r = relation(a, b, graph.projections, graph.exacts)
+        if r ~= pair.last then
+            graph.behind[a][b] = r == 1 or nil
+            graph.behind[b][a] = r == -1 or nil
+            pair.last = r
+            changed = true
+        end
+    end
+    if changed then return drawOrder(graph.items, graph.behind) end
     return order
 end
 
