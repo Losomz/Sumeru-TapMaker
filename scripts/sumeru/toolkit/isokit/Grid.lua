@@ -2,8 +2,8 @@
 local Grid = {}
 local ROUND_OFF = 1e-9 -- 米，吸附坐标正好相差一个容差时，两种比较方向应得到同一结果
 
-Grid.SIZE = 0.5          -- 地上格子
-Grid.TOP = 0.25          -- 台面上吸格
+Grid.SIZE = 0.5          -- 地上格子；台面也按它分格（TopCells）
+Grid.TOP_SLACK = 0.05    -- 小件比台面格子宽出不超过这么多，还算占一格
 Grid.WALL_X = 0.25       -- 墙上沿墙吸格
 Grid.WALL_Y = 0.05       -- 墙上高度吸格
 Grid.WALL_MIN = 0.2      -- 挂件底边离地至少这么高
@@ -36,6 +36,24 @@ function Grid.CellsOf(boxes)
     local x0, z0, x1, z1 = Grid.Bounds(boxes)
     local size = Grid.SIZE
     return math.max(1, math.ceil((x1 - x0) / size - 1e-6)), math.max(1, math.ceil((z1 - z0) / size - 1e-6))
+end
+
+-- 台面分格，跟地上一样大约 SIZE 一格：长宽各四舍五入成整数格（至少一格），均分整张台面。
+---@param hw number 台面宽（x）
+---@param hd number 台面深（z）
+---@return integer nx, integer nz, number cw, number cd
+function Grid.TopCells(hw, hd)
+    local nx = math.max(1, math.floor(hw / Grid.SIZE + 0.5))
+    local nz = math.max(1, math.floor(hd / Grid.SIZE + 0.5))
+    return nx, nz, hw / nx, hd / nz
+end
+
+-- 小件在台面一条轴上占几格。
+---@param size number 小件这条边多长
+---@param cell number 台面一格多长
+---@return integer
+function Grid.TopSpan(size, cell)
+    return math.max(1, math.ceil((size - Grid.TOP_SLACK) / cell - 1e-6))
 end
 
 ---@param boxes IsoBox[]

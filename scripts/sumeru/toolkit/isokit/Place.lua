@@ -112,11 +112,12 @@ end
 ---@param key string
 ---@param boxes IsoBox[]
 ---@param host? string
+---@param skip? table<string, boolean> 这些不按方块判（同一张台面上的按格子判过了）
 ---@return string?
-local function hitItem(board, key, boxes, host)
+local function hitItem(board, key, boxes, host, skip)
     for _, otherKey in ipairs(board.order) do
         local other = board.items[otherKey]
-        if otherKey ~= key and otherKey ~= host and other.def.layer ~= "flat" then
+        if otherKey ~= key and otherKey ~= host and other.def.layer ~= "flat" and not (skip and skip[otherKey]) then
             local otherBoxes = other.boxes
             for i = 1, #boxes do
                 local a = boxes[i]
@@ -168,6 +169,63 @@ local function checkFloor(board, key, def, pose)
     return { on = "floor", x = x, y = base, z = z, turn = pose.turn }
 end
 
+-- 台面格子跟地上一样：台面按 Grid.TopCells 均分成大约 0.5 米的格，小件占整格（Grid.TopSpan），
+-- 中心在占的那几格正中。同一张台面上的东西按格子判占没占，不按方块。
+
+---@class IsoTopSpot
+---@field x number 中心，相对台面中心
+---@field z number
+---@field ix integer 占的第一格（从 0 数）
+---@field iz integer
+---@field kx integer 占几格
+---@field kz integer
+
+-- 小件在这张台面上能落的位置（先 z 后 x 从小到大）。只看尺寸，不管台面上已经有什么；自动摆、拖动、画格子都用它。
+---@param host IsoPropDef 台面那件
+---@param hostTurn integer
+---@param def IsoPropDef 要放上去的小件
+---@param turn integer
+---@return IsoTopSpot[]
+function Place.TopSpots(host, hostTurn, def, turn)
+    local hw, hd = Orient.Size(assert(host.w), assert(host.d), hostTurn)
+    local cw, cd = Orient.Size(assert(def.w), assert(def.d), turn)
+    local nx, nz, sx, sz = Grid.TopCells(hw, hd)
+    local kx, kz = Grid.TopSpan(cw, sx), Grid.TopSpan(cd, sz)
+    local spots = {}
+    for iz = 0, nz - kz do
+        for ix = 0, nx - kx do
+            spots[#spots + 1] = {
+                x = -hw / 2 + (ix + kx / 2) * sx, z = -hd / 2 + (iz + kz / 2) * sz,
+                ix = ix, iz = iz, kx = kx, kz = kz,
+            }
+        end
+    end
+    return spots
+end
+
+-- 离 (x, z) 最近的落点（吸格）；这件比台面还大就是 nil。
+---@param host IsoPropDef
+---@param hostTurn integer
+---@param def IsoPropDef
+---@param turn integer
+---@param x number 相对台面中心
+---@param z number
+---@return IsoTopSpot?
+function Place.TopSpot(host, hostTurn, def, turn, x, z)
+    local best, bestD
+    for _, s in ipairs(Place.TopSpots(host, hostTurn, def, turn)) do
+        local d = (s.x - x) ^ 2 + (s.z - z) ^ 2
+        if not bestD or d < bestD - EPS then best, bestD = s, d end
+    end
+    return best
+end
+
+---@param a IsoTopSpot
+---@param b IsoTopSpot
+local function spotsOverlap(a, b)
+    return a.ix < b.ix + b.kx and b.ix < a.ix + a.kx and a.iz < b.iz + b.kz and b.iz < a.iz + a.kz
+end
+
 ---@param board IsoBoard
 ---@param key string
 ---@param def IsoPropDef
@@ -177,15 +235,24 @@ local function checkTop(board, key, def, pose)
     local host = pose.host and pose.host ~= key and board.items[pose.host]
     if not host or not host.def.top or host.pose.on ~= "floor" then return nil, "host" end
     if def.small ~= true then return nil, "small" end
-    local x, z = Grid.Snap(pose.x, Grid.TOP), Grid.Snap(pose.z, Grid.TOP)
-    local hw, hd = Orient.Size(assert(host.def.w), assert(host.def.d), host.pose.turn)
-    local cw, cd = Orient.Size(assert(def.w), assert(def.d), pose.turn)
-    if math.abs(x) + cw / 2 > hw / 2 + EPS or math.abs(z) + cd / 2 > hd / 2 + EPS then return nil, "nofit" end
+    local hdef, hturn = host.def, host.pose.turn
+    local spot = Place.TopSpot(hdef, hturn, def, pose.turn, pose.x, pose.z)
+    if not spot then return nil, "nofit" end
     ---@type IsoPose
-    local snapped = { on = "top", host = pose.host, x = x, y = 0, z = z, turn = pose.turn }
+    local snapped = { on = "top", host = pose.host, x = spot.x, y = 0, z = spot.z, turn = pose.turn }
     local boxes = Place.WorldBoxes(board, def, snapped)
     if hitsPanel(board.geo, boxes) then return nil, "high" end
-    local by = hitItem(board, key, boxes, pose.host)
+    local siblings = {}
+    for _, otherKey in ipairs(board.order) do
+        local other = board.items[otherKey]
+        local op = other.pose
+        if otherKey ~= key and op.on == "top" and op.host == pose.host then
+            local at = Place.TopSpot(hdef, hturn, other.def, op.turn, op.x, op.z)
+            if at and spotsOverlap(spot, at) then return nil, "taken", otherKey end
+            siblings[otherKey] = true
+        end
+    end
+    local by = hitItem(board, key, boxes, pose.host, siblings)
     if by then return nil, "taken", by end
     return snapped
 end
