@@ -63,7 +63,7 @@ end
 
 | 接口 | 说明 |
 |---|---|
-| `RedeemKit.new(opts)` | `codes`：内置码 `{[码]={{name, number}, ...}}`，大小写不分。`redeemed`：返回存档里记已领内置码那张表的函数（不给只记在内存里，重启就忘）。`clientId`：TapTap 礼包的 Client ID，空着就不连 TapTap。`region`：`cn`（默认）或 `global`，两边的礼包数据不互通。`json`：编解码器，默认全局 `cjson`。`messages`：按键覆盖提示语。`simulate=true`（桌面本地开发）：没填 `clientId` 时不连 TapTap，每个码第一次按成功回调、发 `simulateItems`（默认钻石 ×100），同一个码再兑提示「已经领过了」；填了 `clientId` 就照常请求。测试时可以注入 `http`、`userId`、`now`、`random` |
+| `RedeemKit.new(opts)` | `codes`：内置码 `{[码]={{name, number, q}, ...}}`，大小写不分；`q` 可选，原样带进回调，游戏自己按品质发（拾荒日记的电脑配件补偿码）。`redeemed`：返回存档里记已领内置码那张表的函数（不给只记在内存里，重启就忘）。`clientId`：TapTap 礼包的 Client ID，空着就不连 TapTap。`region`：`cn`（默认）或 `global`，两边的礼包数据不互通。`json`：编解码器，默认全局 `cjson`。`messages`：按键覆盖提示语。`simulate=true`（桌面本地开发）：没填 `clientId` 时不连 TapTap，每个码第一次按成功回调、发 `simulateItems`（默认钻石 ×100），同一个码再兑提示「已经领过了」；填了 `clientId` 就照常请求。测试时可以注入 `http`、`userId`、`now`、`random` |
 | `kit:Redeem(code, callback)` | 输入只去掉空白。先查内置码（不分大小写），命中就当场发奖、把码记进 `redeemed()` 的表，`activityId` 是码本身；没命中再交给 TapTap，大小写原样提交（TapTap 随机码是小写）。成功回调 `callback(true, {activityId, items={{name, number}}})`，失败回调 `callback(false, {code, message})`。每次只回调一次 |
 | `kit:IsBusy()` | 上一个请求还没返回 |
 | `RedeemKit.UserId()` | 当前 TapTap 账号 ID，依次尝试 `GetUserId()`、`clientCloud.userId`、`lobby:GetMyUserId()`。拿不到返回 nil |

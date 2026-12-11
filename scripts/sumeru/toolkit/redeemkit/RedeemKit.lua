@@ -176,7 +176,7 @@ function RedeemKit:local_(key,callback)
  if used[key] then return self:fail_(callback,100025) end
  used[key]=true
  local items={}
- for i,it in ipairs(self.codes[key]) do items[i]={name=it.name,number=it.number} end
+ for i,it in ipairs(self.codes[key]) do items[i]={name=it.name,number=it.number,q=it.q} end -- q：品质（可选，游戏自己认）
  call(callback,true,{activityId=key,items=items})
 end
 
