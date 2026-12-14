@@ -228,8 +228,10 @@ function appVersions() {
     return cfg.appVersion.map((e) => {
         const f = path.join(ROOT, e.file);
         if (!fs.existsSync(f)) return { file: e.file, value: null, why: "文件不存在" };
-        const m = fs.readFileSync(f, "utf8").match(new RegExp(e.match, "m"));
-        return { file: e.file, value: m ? m[1] : null, why: m ? "" : "没找到版本号" };
+        const hits = [...fs.readFileSync(f, "utf8").matchAll(new RegExp(e.match, "gm"))];
+        if (hits.length === 0) return { file: e.file, value: null, why: "没找到版本号" };
+        if (hits.length > 1) return { file: e.file, value: null, why: `命中 ${hits.length} 处版本号，请收紧正则保持唯一` };
+        return { file: e.file, value: hits[0][1], why: "" };
     });
 }
 

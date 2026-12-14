@@ -72,9 +72,13 @@ function RedeemKit.Normalize(code) return (tostring(code or ""):gsub("%s+","")) 
 
 local function globalJson() local ok,v=pcall(function() return cjson end);return ok and v or nil end
 
--- 校验是否为结构合法的远程配置对象（拒绝数组如 [1] 以及无任何已知配置段的对象如 {"other":1}）。
+-- 校验是否为结构合法的远程配置对象（拒绝数组如 [1]、无已知配置段的对象如 {"other":1}、以及非正整数的畸形 version）。
 local function isRemoteDoc(t)
  if type(t)~="table" or t[1]~=nil then return false end
+ if t.version~=nil then
+  local v=t.version
+  if type(v)~="number" or v~=v or v==math.huge or v==-math.huge or math.floor(v)~=v or v<1 then return false end
+ end
  return t.codes~=nil or t.hashes~=nil or t.debug~=nil or t.redeem~=nil or t.admins~=nil or t.disabledAdmins~=nil or t.redeemEnabled~=nil
 end
 
@@ -275,7 +279,7 @@ function RedeemKit:send_(body,done)
  if not ok then done(0,nil,tostring(err)) end
 end
 
--- 将一次兑换的已领标记读写固定在同一张表上，且用 pcall 保护只读代理表写入异常。
+-- 将一次兑换的已领标记读写固定在同一张表上，用 pcall 保护写入/回滚异常，并回读确认写入实际生效（防止静默忽略写入的代理表）。
 local function makeMarkPair(targetUsed,rid)
  local committed=false
  local prev=nil
@@ -288,6 +292,11 @@ local function makeMarkPair(targetUsed,rid)
   local okWrite,werr=pcall(function() targetUsed[rid]=true end)
   if not okWrite then
    print("[RedeemKit] 写入已领标记失败："..tostring(werr))
+   return false,"write_error"
+  end
+  local okVerify,verified=pcall(function() return targetUsed[rid] end)
+  if not okVerify or verified~=true then
+   print("[RedeemKit] 已领标记回读校验失败，拒绝放行")
    return false,"write_error"
   end
   committed=true
@@ -491,14 +500,14 @@ function RedeemKit:redeemCore_(code,deferCommit,callback)
   if self.busy then return self:fail_(callback,"busy") end
   self.busy=true
   local done=false
-  local function onRemote(ok,raw,err)
+  local function onRemote(ok,raw,err,noFallback)
    if done then return end
    done=true
    self.busy=false
    self.pending_=nil
    local fine,perr=pcall(function()
     local cfg=ok and RedeemKit.ParseRemote(raw,self.json) or nil
-    if not cfg and type(self.remoteFallback)=="function" then
+    if not cfg and not noFallback and type(self.remoteFallback)=="function" then
      local fok,fraw=pcall(self.remoteFallback)
      if fok then cfg=RedeemKit.ParseRemote(fraw,self.json) end
     end
@@ -606,6 +615,7 @@ function RedeemKit:Execute(code,opts)
     if not gok then
      safeCall(opts.notice,grantErrText)
     elseif type(gtext)~="string" or gtext=="" then
+     if type(undo)=="function" then safeCall(undo) end
      safeCall(opts.notice,emptyText)
     else
      local committed,commitReason=true,nil

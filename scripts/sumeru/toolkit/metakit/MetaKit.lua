@@ -67,8 +67,8 @@ end
 
 local function cfgVersion_(cfg)
  if type(cfg)~="table" then return nil end
- local v=tonumber(cfg.version)
- if type(v)=="number" and v==v and v~=math.huge and v~=-math.huge and math.floor(v)==v and v>0 then
+ local v=cfg.version
+ if type(v)=="number" and v==v and v~=math.huge and v~=-math.huge and math.floor(v)==v and v>=1 then
   return math.floor(v)
  end
  return nil
@@ -96,6 +96,191 @@ local function isRedeemClosed_(cfg)
  return false
 end
 
+local function deepCopy_(v,seen)
+ if type(v)~="table" then return v end
+ seen=seen or {}
+ if seen[v] then return seen[v] end
+ local out={}
+ seen[v]=out
+ for k,val in pairs(v) do out[deepCopy_(k,seen)]=deepCopy_(val,seen) end
+ return out
+end
+
+local function tighterExpire_(curExp,incExp)
+ if incExp==nil then return curExp end
+ local incTs=Env.ParseExpire(incExp,8)
+ if not incTs then return incExp end -- 非法过期串在运行时按 fail-closed 拒绝，比合法日期更严
+ if curExp==nil then return incExp end
+ local curTs=Env.ParseExpire(curExp,8)
+ if not curTs then return curExp end
+ return incTs<curTs and incExp or curExp
+end
+
+local function uidSet_(u)
+ if u==nil then return nil,true end
+ local set,n={},0
+ if type(u)=="table" then
+  if next(u)==nil then return nil,false end
+  for k,v in pairs(u) do
+   if type(k)=="number" then
+    local id=Env.IdKey(v);if id=="" then return nil,false end
+    set[id]=true;n=n+1
+   elseif v==true then
+    local id=Env.IdKey(k);if id=="" then return nil,false end
+    set[id]=true;n=n+1
+   elseif v~=false then
+    return nil,false
+   end
+  end
+  return n>0 and set or nil,n>0
+ elseif type(u)=="string" or type(u)=="number" then
+  local id=Env.IdKey(u);if id=="" then return nil,false end
+  set[id]=true
+  return set,true
+ end
+ return nil,false
+end
+
+local function intersectUids_(curUid,incUid)
+ if incUid==nil then return curUid end
+ local incSet,incOk=uidSet_(incUid)
+ if not incOk then return {} end -- 非法 uid 在运行时按 fail-closed 拒绝，比合法 uid 更严
+ if curUid==nil then return deepCopy_(incUid) end
+ local curSet,curOk=uidSet_(curUid)
+ if not curOk then return curUid end
+ local out={}
+ for id in pairs(curSet) do if incSet[id] then out[#out+1]=id end end
+ if #out==0 then return {} end -- 交集为空：无人可领（fail-closed）
+ return #out==1 and out[1] or out
+end
+
+local function tightenEntry_(curEntry,incEntry)
+ if type(incEntry)~="table" then return {enabled=false} end
+ local c=curEntry
+ if type(c)~="table" then return curEntry end
+ if c[1]~=nil then c={items=deepCopy_(c)} else c=deepCopy_(c) end
+ local inc=incEntry[1]~=nil and {items=incEntry} or incEntry
+ if inc.disabled==true or inc.enabled==false
+  or (inc.disabled~=nil and type(inc.disabled)~="boolean")
+  or (inc.enabled~=nil and type(inc.enabled)~="boolean") then
+  c.enabled=false
+  return c
+ end
+ c.expire=tighterExpire_(c.expire,inc.expire)
+ c.uid=intersectUids_(c.uid,inc.uid)
+ return c
+end
+
+local function findNormalizedKey_(map,normKey)
+ if type(map)~="table" then return nil,nil end
+ if map[normKey]~=nil then return normKey,map[normKey] end
+ for k,v in pairs(map) do
+  if RedeemKit.Normalize(k):lower()==normKey then return k,v end
+ end
+ return nil,nil
+end
+
+-- 单调收紧合并（Restrictive Intersection）：只从 incoming 吸收更严格的限制（总闸关闭、单用户禁用/收紧过期/关 flag、
+-- disabledAdmins 并集、单码停用/收紧过期/交集限号），绝不放宽或新增任何授权、单用户、总闸或可领码。
+local function mergeRestrictions_(cur,inc)
+ if type(cur)~="table" or type(inc)~="table" then return cur,false end
+ local m=deepCopy_(cur)
+ local tightenedDebug=false
+ -- 1. debug 总闸收紧
+ if isDebugClosed_(inc) then
+  if type(m.debug)~="table" then m.debug={} end
+  if not isDebugClosed_(m) then tightenedDebug=true end
+  m.debug.enabled=false
+ end
+ -- 2. disabledAdmins 并集收紧
+ if type(inc.disabledAdmins)=="table" then
+  local existing={}
+  local list={}
+  if type(m.disabledAdmins)=="table" then
+   for _,v in ipairs(m.disabledAdmins) do
+    local id=Env.IdKey(v);if id~="" and not existing[id] then existing[id]=true;list[#list+1]=id end
+   end
+  end
+  for _,v in ipairs(inc.disabledAdmins) do
+   local id=Env.IdKey(v);if id~="" and not existing[id] then existing[id]=true;list[#list+1]=id;tightenedDebug=true end
+  end
+  if #list>0 then m.disabledAdmins=list end
+ end
+ -- 3. debug.users 单用户收紧（永不新增启用用户，永不把禁用用户改回启用）
+ local incUsers=type(inc.debug)=="table" and type(inc.debug.users)=="table" and inc.debug.users or nil
+ if incUsers then
+  if type(m.debug)~="table" then m.debug={enabled=not isDebugClosed_(m),users={}} end
+  if type(m.debug.users)~="table" then m.debug.users={} end
+  local curById={}
+  for k in pairs(m.debug.users) do
+   local id=Env.IdKey(k);if id~="" then curById[id]=k end
+  end
+  for rawK,incRule in pairs(incUsers) do
+   local id=Env.IdKey(rawK)
+   if id~="" then
+    local curKey=curById[id]
+    local curRule=curKey and m.debug.users[curKey] or nil
+    local incDisables=(incRule==false) or (type(incRule)~="table" and incRule~=true)
+     or (type(incRule)=="table" and incRule.enabled~=true)
+    if incDisables then
+     m.debug.users[curKey or id]={enabled=false}
+     tightenedDebug=true
+    elseif type(incRule)=="table" and curRule~=nil and curRule~=false then
+     -- 仅当现有规则原本允许时才收紧其 expire / flags，不给原本不在列表的账号授权
+     local baseRule=curRule==true and {enabled=true} or (type(curRule)=="table" and curRule or nil)
+     if baseRule and baseRule.enabled==true then
+      baseRule.expire=tighterExpire_(baseRule.expire,incRule.expire)
+      if incRule.flags~=nil then
+       if type(incRule.flags)~="table" then
+        baseRule.enabled=false
+       else
+        baseRule.flags=type(baseRule.flags)=="table" and baseRule.flags or {}
+        for fk,fv in pairs(incRule.flags) do
+         if fv==false or type(fv)~="boolean" then baseRule.flags[fk]=false end
+        end
+       end
+      end
+      m.debug.users[curKey or id]=baseRule
+     end
+    end
+   end
+  end
+  -- 现存用户若在 incoming.debug.users 中已被移除，同样按交集收紧为禁用
+  local incById={}
+  for rawK in pairs(incUsers) do local id=Env.IdKey(rawK);if id~="" then incById[id]=true end end
+  for id,curKey in pairs(curById) do
+   if not incById[id] then
+    m.debug.users[curKey]={enabled=false}
+    tightenedDebug=true
+   end
+  end
+ end
+ -- 4. redeem 总闸收紧
+ if isRedeemClosed_(inc) then
+  if type(m.redeem)~="table" then m.redeem={} end
+  m.redeem.enabled=false
+ end
+ -- 5. codes / hashes 逐项收紧（永不新增码，永不重新启用停用码；若 incoming 对应表已删除该码同样收紧为停用）
+ if type(m.codes)=="table" and type(inc.codes)=="table" then
+  for ck,ce in pairs(m.codes) do
+   local nk=RedeemKit.Normalize(ck):lower()
+   local _,ie=findNormalizedKey_(inc.codes,nk)
+   if ie~=nil then m.codes[ck]=tightenEntry_(ce,ie) else m.codes[ck]={enabled=false} end
+  end
+ end
+ if type(m.hashes)=="table" and type(inc.hashes)=="table" then
+  for hk,he in pairs(m.hashes) do
+   local nk=tostring(hk):lower()
+   local ie=inc.hashes[hk]
+   if ie==nil then
+    for ik,iv in pairs(inc.hashes) do if tostring(ik):lower()==nk then ie=iv;break end end
+   end
+   if ie~=nil then m.hashes[hk]=tightenEntry_(he,ie) else m.hashes[hk]={enabled=false} end
+  end
+ end
+ return m,tightenedDebug
+end
+
 local function isCacheExpired_(ttl)
  if not Meta.remoteCfg or Meta.remoteCfgAt==nil then return true end
  local delta=clockSec()-Meta.remoteCfgAt
@@ -113,6 +298,7 @@ local function cancelActiveFetch_(reason)
 end
 
 local function resetRemoteCache_(invalidateAuth,captureSdkRaw)
+ local prevLockedRaw=lastSdkRaw
  cancelActiveFetch_("配置已重置")
  Meta.remoteCfg=nil
  Meta.remoteCfgAt=nil
@@ -121,7 +307,14 @@ local function resetRemoteCache_(invalidateAuth,captureSdkRaw)
  maxVersion=nil
  hasLiveFetch=false
  authInvalidated=invalidateAuth==true
- lastSdkRaw=captureSdkRaw and readCurrentSdkRaw_() or nil
+ if captureSdkRaw then
+  lastSdkRaw=readCurrentSdkRaw_()
+ elseif prevLockedRaw~=nil and readCurrentSdkRaw_()==prevLockedRaw then
+  -- 仅切时钟等重设时，若底层仍是已锁定的同一份旧快照，不将其当冷启动重新导入
+  lastSdkRaw=prevLockedRaw
+ else
+  lastSdkRaw=nil
+ end
  remoteSeq=remoteSeq+1
  appliedSeq=remoteSeq
  minAcceptedSeq=remoteSeq
@@ -152,7 +345,9 @@ function Meta.Setup(cfg)
  fetchFn=cfg.fetchConfig
  getFn=cfg.getConfig
  readyFn=cfg.remoteReady
- if cfg.clearCache==true or Meta.remoteFile~=prevFile or fetchFn~=prevFetch or getFn~=prevGet or readyFn~=prevReady or clockFn~=prevClock then
+ local sourceChanged=(Meta.remoteFile~=prevFile or getFn~=prevGet)
+ if cfg.clearCache==true or sourceChanged or fetchFn~=prevFetch or readyFn~=prevReady or clockFn~=prevClock then
+  if sourceChanged then lastSdkRaw=nil end
   resetRemoteCache_(false,false)
  end
  return Meta
@@ -202,7 +397,8 @@ local function applyConfig_(raw,seq,silent)
  local nv=cfgVersion_(cfg)
  if seq~=nil then
   if seq<appliedSeq or seq<minAcceptedSeq then return nil end
-  if maxVersion~=nil and nv~=nil and nv<maxVersion then return nil end
+  -- 一旦建立过正整数版本下限，禁止低版本或缺失版本号的配置覆盖/放宽
+  if maxVersion~=nil and (nv==nil or nv<maxVersion) then return nil end
   appliedSeq=seq
   if nv~=nil then maxVersion=math.max(maxVersion or 0,nv) end
  else
@@ -220,8 +416,10 @@ local function applyConfig_(raw,seq,silent)
  return cfg
 end
 
--- 审慎吸收 SDK 预拉快照：无序快照绝不可降级版本、绝不可重开已关闭的调试/兑换总闸，
--- 在已发起过现拉、清缓存或重验中时绝不可重新授予调试权限；仅在冷启动未现拉时初始化，或在现拉失败时吸收更严格的关闸快照。
+-- 审慎吸收 SDK 预拉快照：
+-- 1. 冷启动尚未现拉/清缓存/重验时，可作为初始缓存；
+-- 2. 一旦已有 Meta.remoteCfg，无序 SDK 快照绝不整表替换、绝不降级版本、绝不延长 TTL、绝不新增/恢复任何账号或单码，
+--    只通过 mergeRestrictions_ 单调合并新增的禁止条件（总闸、账号、flag、单码、限领）。
 local function syncSdkSnapshot_(forRedeemFallback)
  local raw=readCurrentSdkRaw_()
  if raw==nil or raw==lastSdkRaw then return end
@@ -247,27 +445,9 @@ local function syncSdkSnapshot_(forRedeemFallback)
   authInvalidated=false
   return
  end
- local cur=Meta.remoteCfg
- local curDbgClosed=isDebugClosed_(cur)
- local curRedClosed=isRedeemClosed_(cur)
- local newDbgClosed=isDebugClosed_(cfg)
- local newRedClosed=isRedeemClosed_(cfg)
- -- 绝不允许无序 SDK 快照把任何已关闭的总闸重新打开
- if (curDbgClosed and not newDbgClosed) or (curRedClosed and not newRedClosed) then return end
- local moreRestrictive=(newDbgClosed and not curDbgClosed) or (newRedClosed and not curRedClosed)
- if moreRestrictive then
-  Meta.remoteCfg=cfg
-  if nv~=nil then maxVersion=math.max(maxVersion or 0,nv) end
-  if newDbgClosed then authInvalidated=true end
-  return
- end
- -- 仅在从未发起过现拉、未处于重验中、且快照版本严格更新时才更新冷启动预拉缓存
- if not hasLiveFetch and not authInvalidated and nv~=nil and maxVersion~=nil and nv>maxVersion then
-  Meta.remoteCfg=cfg
-  Meta.remoteCfgAt=clockSec()
-  remoteCfgAge=0
-  maxVersion=nv
- end
+ local merged,tightenedDbg=mergeRestrictions_(Meta.remoteCfg,cfg)
+ Meta.remoteCfg=merged
+ if tightenedDbg and isDebugClosed_(merged) then authInvalidated=true end
 end
 
 -- 解析并缓存远程配置表（字符串按 JSON 解，表直接用）。
@@ -318,7 +498,7 @@ function Meta.Update(dt)
  Meta.CheckTimeout(dt)
 end
 
--- 取当前可用的远程配置表（按安全顺序吸收 SDK 预拉快照）。
+-- 取当前可用的远程配置表（按单调收紧原则吸收 SDK 预拉快照）。
 function Meta.RemoteConfig()
  Meta.CheckTimeout(0)
  syncSdkSnapshot_(false)
@@ -336,7 +516,7 @@ function Meta.FreshRemoteConfig(opts)
  return Meta.remoteCfg
 end
 
--- 主动刷新远程配置（带单调请求序号 + 最低接受代次防乱序覆盖 + 取代即取消旧请求 + 独立超时保护 + 单次回调保证）；
+-- 主动刷新远程配置（先安装新请求再通知旧回调防重入覆盖 + 单调序号与版本下限 + 独立超时保护 + 单次回调保证）；
 -- opts 可选：{ force=true（取代在途旧请求发起新一轮拉取）, invalidateAuth=true（重验期间隐藏正式调试权限）, timeout=秒 }。
 -- onDone(ok, err) 可选，成功时 err 严格为 nil。
 function Meta.RefreshRemoteConfig(onDone,opts)
@@ -359,9 +539,7 @@ function Meta.RefreshRemoteConfig(onDone,opts)
   if onDone then pcall(onDone,false,"正在刷新") end
   return false
  end
- if force and activeFetch then
-  cancelActiveFetch_("已被新请求取代")
- end
+ local prevFetch=force and activeFetch or nil
  local fn=type(fetchFn)=="function" and fetchFn or TelemetryKit.FetchConfigFile
  hasLiveFetch=true
  remoteSeq=remoteSeq+1
@@ -369,10 +547,11 @@ function Meta.RefreshRemoteConfig(onDone,opts)
  if force or invalidate then minAcceptedSeq=reqSeq end
  local timeoutSec=tonumber(opts.timeout) or Meta.remoteTimeout
  local called=false
+ local myFetch
  local function settle(fok,content,ferr,cancelled)
   if called then return end
   called=true
-  if activeFetch and activeFetch.seq==reqSeq then
+  if activeFetch==myFetch then
    activeFetch=nil
    Meta.remoteFetching=false
   end
@@ -382,6 +561,16 @@ function Meta.RefreshRemoteConfig(onDone,opts)
    return
   end
   if reqSeq<appliedSeq or reqSeq<minAcceptedSeq then
+   -- 旧响应绝不放宽或授予权限，但若携带更新/同版收紧条件仍单调合并进缓存
+   local incCfg=fok and RedeemKit.ParseRemote(content,globalJson()) or nil
+   if incCfg and Meta.remoteCfg then
+    local nv=cfgVersion_(incCfg)
+    if maxVersion==nil or nv==nil or nv>=maxVersion then
+     local merged,tightenedDbg=mergeRestrictions_(Meta.remoteCfg,incCfg)
+     Meta.remoteCfg=merged
+     if tightenedDbg and isDebugClosed_(merged) then authInvalidated=true end
+    end
+   end
    notify()
    if onDone then pcall(onDone,false,"已有更新的配置") end
    return
@@ -403,7 +592,7 @@ function Meta.RefreshRemoteConfig(onDone,opts)
   notify()
   if onDone then pcall(onDone,okCfg,errMsg) end
  end
- activeFetch={
+ myFetch={
   seq=reqSeq,
   elapsed=0,
   startedAt=clockSec(),
@@ -411,7 +600,13 @@ function Meta.RefreshRemoteConfig(onDone,opts)
   onTimeout=function(msg) settle(false,nil,msg,false) end,
   onCancel=function(msg) settle(false,nil,msg,true) end,
  }
+ activeFetch=myFetch
  Meta.remoteFetching=true
+ if prevFetch and prevFetch.onCancel then prevFetch.onCancel("已被新请求取代") end
+ if activeFetch~=myFetch then
+  settle(false,nil,"已被新请求取代",true)
+  return false
+ end
  notify()
  local ok,err=pcall(fn,Meta.remoteFile,function(fok,content,ferr) settle(fok,content,ferr,false) end)
  if not ok then
@@ -421,7 +616,7 @@ function Meta.RefreshRemoteConfig(onDone,opts)
  return true
 end
 
--- 给 RedeemKit.new 直接用的远程拉取与回退函数对（与 RefreshRemoteConfig 共用单调请求序号，旧响应与旧版本均不得覆盖新配置）。
+-- 给 RedeemKit.new 直接用的远程拉取与回退函数对（共用单调序号；被强制重验取代且新配置尚未生效时拒绝拿旧开启缓存结算）。
 function Meta.RedeemRemote()
  local remote=function(done)
   Meta.CheckTimeout(0)
@@ -431,7 +626,7 @@ function Meta.RedeemRemote()
     return done(true,Meta.remoteCfg)
    end
    if Env.IsDev() and not Meta.remoteCfg then return done(true,{codes={},hashes={}}) end
-   return done(false,nil,"远程服务未就绪")
+   return done(false,nil,"远程服务未就绪",true)
   end
   local fn=type(fetchFn)=="function" and fetchFn or TelemetryKit.FetchConfigFile
   hasLiveFetch=true
@@ -446,9 +641,30 @@ function Meta.RedeemRemote()
    pendingRedeem[pid]=nil
    if fok and type(content)=="string" then lastSdkRaw=content end
    if reqSeq<appliedSeq or reqSeq<minAcceptedSeq then
-    -- 已有更新的远端配置生效，绝不用慢到的旧响应覆盖，把较新配置（未过期）交给本次兑换核验
-    if Meta.remoteCfg and not isCacheExpired_(Meta.redeemFallbackTTL) then return done(true,Meta.remoteCfg) end
-    return done(false,nil,"配置已更新，请重试")
+    -- 先单调吸收本次响应里任何新增的关闸/停用限制（绝不放宽，绝不解除重验）
+    local incCfg=fok and RedeemKit.ParseRemote(content,globalJson()) or nil
+    if incCfg then
+     local nv=cfgVersion_(incCfg)
+     if maxVersion==nil or nv==nil or nv>=maxVersion then
+      if Meta.remoteCfg then
+       local merged,tightenedDbg=mergeRestrictions_(Meta.remoteCfg,incCfg)
+       Meta.remoteCfg=merged
+       if nv~=nil then maxVersion=math.max(maxVersion or 0,nv) end
+       if tightenedDbg and isDebugClosed_(merged) then authInvalidated=true end
+      elseif isRedeemClosed_(incCfg) then
+       Meta.remoteCfg=incCfg
+       Meta.remoteCfgAt=clockSec()
+       remoteCfgAge=0
+       if nv~=nil then maxVersion=math.max(maxVersion or 0,nv) end
+      end
+     end
+    end
+    -- 只有更新的重验请求已真正生效（appliedSeq >= minAcceptedSeq）才用已确认的新缓存结算；
+    -- 否则禁止回退旧开启缓存（传 noFallback=true），直接提示重试
+    if appliedSeq>=minAcceptedSeq and Meta.remoteCfg and not isCacheExpired_(Meta.redeemFallbackTTL) then
+     return done(true,Meta.remoteCfg)
+    end
+    return done(false,nil,"配置更新中，请重试",true)
    end
    if fok then
     local cfg=applyConfig_(content,reqSeq,false)

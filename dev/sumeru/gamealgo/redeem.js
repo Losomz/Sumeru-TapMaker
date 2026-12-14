@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // GameAlgo 远程兑换码与调试权限（身份 + 状态双重核验）管理工具，不进游戏包。
-// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（自动确保 .gamealgo/.gitignore 忽略明文）；
+// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（自动确保 .gamealgo/.gitignore 有效忽略明文）；
 // 发布时自动剥离 note 并把私发码转为 SHA-256 哈希，生成 .gamealgo/redeem.json 推上 GameAlgo 服务器。
 "use strict";
 
@@ -20,6 +20,10 @@ const MAX_CODE_LEN = 40;
 const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
 
 const BOOL_FLAGS = new Set(["private", "publish", "on", "off", "force"]);
+const ALLOWED_LEDGER_KEYS = new Set([
+ "version", "fileName", "salt", "redeem", "debug", "entries",
+ "admins", "disabledAdmins", "redeemEnabled",
+]);
 const ALLOWED_FLAGS = {
  init: new Set(["force", "file"]),
  list: new Set([]),
@@ -162,6 +166,16 @@ function parseFlagsSpec(v, base = { panel: true }) {
  return out;
 }
 
+function validateUserFlagsObject(flags, uid) {
+ if (flags === undefined) return;
+ if (!isPlainObject(flags)) die("台账损坏：调试账号 " + uid + " 的 flags 必须是对象");
+ for (const [k, v] of Object.entries(flags)) {
+  if (typeof v !== "boolean") {
+   die(`台账损坏：调试账号 ${uid} 的 flags.${k} 必须是布尔值，收到 ${typeof v}`);
+  }
+ }
+}
+
 // 解析 "神火种:10,深渊星铁:5" 或 "神火种:-2"（支持可选品质 :q6）
 function parseItems(str) {
  if (!str || str === true) die("缺少 --items，例如 --items \"钻石:100,强化石:5\" 或 \"神火种:-2\"");
@@ -188,6 +202,20 @@ function formatItems(items) {
  }).join("、");
 }
 
+function isLedgerIgnoredBy(content) {
+ let ignored = false;
+ for (const rawLine of content.split(/\r?\n/)) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith("#")) continue;
+  const neg = line.startsWith("!");
+  const pat = (neg ? line.slice(1) : line).replace(/^\//, "");
+  if (pat === "*" || pat === "redeem-ledger.json" || pat === "*.json") {
+   ignored = !neg;
+  }
+ }
+ return ignored;
+}
+
 function ensureGaIgnore() {
  fs.mkdirSync(GA_DIR, { recursive: true });
  if (!fs.existsSync(GITIGNORE_PATH)) {
@@ -195,8 +223,7 @@ function ensureGaIgnore() {
   return;
  }
  const content = fs.readFileSync(GITIGNORE_PATH, "utf8");
- const lines = content.split(/\r?\n/).map(l => l.trim());
- if (!lines.includes("*") && !lines.includes("redeem-ledger.json") && !lines.includes("/redeem-ledger.json")) {
+ if (!isLedgerIgnoredBy(content)) {
   const sep = content.endsWith("\n") || content === "" ? "" : "\n";
   fs.writeFileSync(GITIGNORE_PATH, content + sep + "redeem-ledger.json\n", "utf8");
  }
@@ -213,6 +240,132 @@ function createEmptyLedger(fileName) {
  };
 }
 
+function assertPrivateIdSafe(id, code) {
+ if (typeof id !== "string" || !id.trim()) {
+  die("私发码缺少独立活动 ID，拒绝导出以免泄露明文码");
+ }
+ const nid = normalizeCode(id);
+ if (nid === code) {
+  die("私发码的活动 ID 不能与明文码相同，拒绝导出：" + id);
+ }
+ if (code.length > 0 && nid.includes(code)) {
+  die("私发码的活动 ID 不能包含完整兑换码，拒绝导出：" + id);
+ }
+ if (code.length >= 5 && nid.includes(code.slice(0, 5))) {
+  die("私发码的活动 ID 包含兑换码前 5 位前缀（旧格式泄露风险），拒绝导出：" + id);
+ }
+}
+
+function genPrivateId(ledger, code) {
+ const day = nowIso8().slice(0, 10).replace(/-/g, "");
+ const used = new Set();
+ for (const e of ledger.entries || []) {
+  if (e.id) used.add(normalizeCode(e.id));
+  if (e.code) used.add(normalizeCode(e.code));
+ }
+ const prefixes = ["act_" + day + "_", "k" + day + "_", "r_"];
+ for (const pre of prefixes) {
+  for (let i = 0; i < 64; i++) {
+   const cand = pre + crypto.randomBytes(5).toString("hex");
+   const nc = normalizeCode(cand);
+   if (used.has(nc)) continue;
+   if (code && (nc.includes(code) || (code.length >= 5 && nc.includes(code.slice(0, 5))))) continue;
+   return cand;
+  }
+ }
+ // 极端短码（如 1 字符）兜底：剔除与 code 重叠的十六进制字符集生成独立随机 ID
+ const safeHex = [..."0123456789abcdef"].filter(ch => !code || !code.includes(ch));
+ if (safeHex.length >= 4) {
+  for (let i = 0; i < 64; i++) {
+   let body = "";
+   for (let j = 0; j < 12; j++) body += safeHex[crypto.randomInt(safeHex.length)];
+   const cand = "id_" + body;
+   const nc = normalizeCode(cand);
+   if (!used.has(nc) && (!code || !nc.includes(code))) return cand;
+  }
+ }
+ die("无法生成与明文码完全无关的唯一私发活动 ID");
+}
+
+function validateEntriesAndBuild(entries, salt) {
+ const seenIds = new Set();
+ const seenCodes = new Set();
+ const parsedEntries = [];
+ for (const e of entries) {
+  if (!isPlainObject(e)) die("台账损坏：entries 中包含非对象项");
+  if (e.kind !== "public" && e.kind !== "private") {
+   die(`台账损坏：条目 ${e.id || e.code || "(未知)"} 的 kind 无效（仅允许 public 或 private）：${String(e.kind)}`);
+  }
+  const code = normalizeCode(e.code);
+  if (!code) die("台账损坏：存在空兑换码条目");
+  if (code.length > MAX_CODE_LEN) die("台账损坏：兑换码长度超过上限 " + MAX_CODE_LEN + "：" + code);
+  if (seenCodes.has(code)) die("台账存在重复兑换码：" + code);
+  seenCodes.add(code);
+
+  let id;
+  if (e.kind === "private") {
+   assertPrivateIdSafe(e.id, code);
+   id = e.id.trim();
+  } else {
+   id = typeof e.id === "string" && e.id.trim() ? e.id.trim() : code;
+  }
+  const nid = normalizeCode(id);
+  if (seenIds.has(nid)) die("台账存在重复活动 ID（不区分大小写）：" + id);
+  seenIds.add(nid);
+  parsedEntries.push({ e, code, id, nid });
+ }
+
+ for (const item of parsedEntries) {
+  for (const other of parsedEntries) {
+   if (other === item) continue;
+   if (item.code === other.nid) {
+    die(`台账存在码与活动 ID 交叉冲突：条目 ${item.id} 的码与条目 ${other.id} 的 ID 相同`);
+   }
+  }
+ }
+
+ const codes = {};
+ const hashes = {};
+ for (const { e, code, id } of parsedEntries) {
+  if (!Array.isArray(e.items) || e.items.length === 0) die("条目 " + id + " 缺少有效奖品项 items");
+  for (const it of e.items) {
+   if (!isPlainObject(it) || typeof it.name !== "string" || !it.name.trim() || !Number.isInteger(it.number) || it.number === 0) {
+    die("条目 " + id + " 包含非法奖品项：" + JSON.stringify(it));
+   }
+  }
+  if (e.expire !== null && e.expire !== undefined) {
+   if (!validateExpireString(e.expire)) die("条目 " + id + " 的 expire 非法：" + e.expire);
+  }
+  if (e.disabled !== undefined && typeof e.disabled !== "boolean") {
+   die("条目 " + id + " 的 disabled 必须是布尔值");
+  }
+  let normUid = undefined;
+  if (e.uid !== null && e.uid !== undefined) {
+   const arr = Array.isArray(e.uid) ? e.uid : [e.uid];
+   if (arr.length === 0) die("条目 " + id + " 的 uid 不能为空数组");
+   const normList = [];
+   for (const u of arr) {
+    const nu = normalizeUidStrict(u);
+    if (!nu) die("条目 " + id + " 包含非法 uid：" + u);
+    normList.push(nu);
+   }
+   const uniq = [...new Set(normList)];
+   normUid = uniq.length === 1 ? uniq[0] : uniq;
+  }
+
+  const payload = { id, items: e.items };
+  if (e.expire !== null && e.expire !== undefined) payload.expire = e.expire.trim();
+  if (normUid !== undefined) payload.uid = normUid;
+  if (e.disabled) payload.enabled = false;
+  if (e.kind === "private") {
+   hashes[sha256(salt + code)] = payload;
+  } else {
+   codes[code] = payload;
+  }
+ }
+ return { codes, hashes };
+}
+
 function loadLedger(opts = {}) {
  if (!fs.existsSync(LEDGER_PATH)) {
   if (opts.required) {
@@ -227,9 +380,25 @@ function loadLedger(opts = {}) {
   die("台账 JSON 解析失败：" + e.message);
  }
  if (!isPlainObject(data)) die("台账损坏：根节点必须是 JSON 对象");
- const hasKnown = ["version", "entries", "redeem", "debug", "admins", "disabledAdmins", "redeemEnabled"]
-  .some(k => Object.prototype.hasOwnProperty.call(data, k));
- if (!hasKnown) die("台账为空对象或缺少必需结构字段，拒绝按空配置继续操作");
+ if (Object.prototype.hasOwnProperty.call(data, "codes") || Object.prototype.hasOwnProperty.call(data, "hashes")) {
+  die("台账格式错误：检测到发布产物字段 codes/hashes，请确认文件不是线上 redeem.json");
+ }
+ for (const k of Object.keys(data)) {
+  if (!ALLOWED_LEDGER_KEYS.has(k)) {
+   die("台账损坏：包含未识别顶层字段 \"" + k + "\"（是不是把 entries 拼错了？）");
+  }
+ }
+ const isLegacy = Object.prototype.hasOwnProperty.call(data, "admins")
+  || Object.prototype.hasOwnProperty.call(data, "disabledAdmins")
+  || Object.prototype.hasOwnProperty.call(data, "redeemEnabled");
+ if (!Object.prototype.hasOwnProperty.call(data, "entries")) {
+  if (!isLegacy) {
+   die("台账残缺：缺少显式 entries 数组，拒绝按空配置继续操作");
+  }
+  data.entries = [];
+ } else if (!Array.isArray(data.entries)) {
+  die("台账损坏：entries 必须是数组");
+ }
 
  if (data.version !== undefined && (!Number.isInteger(data.version) || data.version < 1)) {
   die("台账损坏：version 必须是正整数");
@@ -271,15 +440,22 @@ function loadLedger(opts = {}) {
   data.debug = { enabled: true, users: {} };
  }
 
- // 先规整已有 users（保留显式布尔 false，拒绝畸形类型），再迁移旧版扁平 admins / disabledAdmins。
+ // 先规整已有 users（检测归一化重复冲突，保留显式布尔 false，校验 flags/expire），再迁移旧版扁平 admins / disabledAdmins。
  const normUsers = {};
  for (const [rawUid, rule] of Object.entries(data.debug.users)) {
   const uid = normalizeUidStrict(rawUid);
   if (!uid) die("台账损坏：debug.users 包含非法 UID：" + rawUid);
+  if (Object.prototype.hasOwnProperty.call(normUsers, uid)) {
+   die("台账损坏：debug.users 存在归一化冲突的重复账号：" + uid);
+  }
   if (typeof rule === "boolean") {
    normUsers[uid] = { enabled: rule, flags: { panel: true }, note: "" };
   } else if (isPlainObject(rule)) {
    if (typeof rule.enabled !== "boolean") die("台账损坏：调试账号 " + uid + " 缺少布尔型 enabled");
+   validateUserFlagsObject(rule.flags, uid);
+   if (rule.expire !== undefined && rule.expire !== null && !validateExpireString(rule.expire)) {
+    die("台账损坏：调试账号 " + uid + " 的 expire 非法：" + rule.expire);
+   }
    normUsers[uid] = { ...rule, enabled: rule.enabled };
   } else {
    die("台账损坏：调试账号 " + uid + " 规则类型无效");
@@ -308,10 +484,10 @@ function loadLedger(opts = {}) {
   delete data.disabledAdmins;
  }
 
- if (data.entries !== undefined && !Array.isArray(data.entries)) {
-  die("台账损坏：entries 必须是数组");
+ // 写操作前统一核验现有 entries 完整性，防止带病台账在改开关时被静默写回
+ if (opts.validateEntries !== false) {
+  validateEntriesAndBuild(data.entries, data.salt);
  }
- data.entries = data.entries || [];
  return data;
 }
 
@@ -323,46 +499,20 @@ function saveLedger(ledger, opts = {}) {
  fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + "\n", "utf8");
 }
 
-function assertPrivateIdSafe(id, code) {
- if (typeof id !== "string" || !id.trim()) {
-  die("私发码缺少独立活动 ID，拒绝导出以免泄露明文码");
- }
- const nid = normalizeCode(id);
- if (nid === code) {
-  die("私发码的活动 ID 不能与明文码相同，拒绝导出：" + id);
- }
- if (code.length >= 4 && nid.includes(code)) {
-  die("私发码的活动 ID 不能包含完整兑换码，拒绝导出：" + id);
- }
- if (code.length >= 5 && nid.includes(code.slice(0, 5))) {
-  die("私发码的活动 ID 包含兑换码前 5 位前缀（旧格式泄露风险），拒绝导出：" + id);
- }
-}
-
-function genPrivateId(ledger, code) {
- const day = nowIso8().slice(0, 10).replace(/-/g, "");
- const used = new Set();
- for (const e of ledger.entries || []) {
-  if (e.id) used.add(normalizeCode(e.id));
-  if (e.code) used.add(normalizeCode(e.code));
- }
- for (let i = 0; i < 64; i++) {
-  const cand = "priv_" + day + "_" + crypto.randomBytes(4).toString("hex");
-  const nc = normalizeCode(cand);
-  if (used.has(nc)) continue;
-  if (code && ((code.length >= 4 && nc.includes(code)) || (code.length >= 5 && nc.includes(code.slice(0, 5))))) continue;
-  return cand;
- }
- die("无法生成唯一私发活动 ID");
-}
-
 // 构造发布到 GameAlgo 的线上 JSON：剥离所有 note，私发码仅写 SHA-256 哈希，禁止任何明文码/前缀泄露与码/ID 交叉冲突。
 function buildRemote(ledger) {
  const users = {};
  for (const [rawUid, rule] of Object.entries(ledger.debug.users || {})) {
   const uid = normalizeUidStrict(rawUid);
-  if (!uid || !rule) continue;
-  const pub = { enabled: rule.enabled === true };
+  if (!uid) die("台账损坏：debug.users 包含非法 UID：" + rawUid);
+  if (Object.prototype.hasOwnProperty.call(users, uid)) {
+   die("台账损坏：debug.users 存在归一化冲突的重复账号：" + uid);
+  }
+  if (!isPlainObject(rule) || typeof rule.enabled !== "boolean") {
+   die("台账损坏：调试账号 " + uid + " 规则无效");
+  }
+  validateUserFlagsObject(rule.flags, uid);
+  const pub = { enabled: rule.enabled };
   if (rule.flags && Object.keys(rule.flags).length > 0) pub.flags = rule.flags;
   if (rule.expire !== undefined && rule.expire !== null) {
    if (!validateExpireString(rule.expire)) die("调试账号 " + uid + " 的 expire 非法：" + rule.expire);
@@ -370,78 +520,16 @@ function buildRemote(ledger) {
   }
   users[uid] = pub;
  }
- const out = {
+ const salt = ledger.salt || "sumeru-redeem-v1:";
+ const { codes, hashes } = validateEntriesAndBuild(ledger.entries || [], salt);
+ return {
   version: ledger.version || 1,
-  salt: ledger.salt || "sumeru-redeem-v1:",
+  salt,
   redeem: { enabled: ledger.redeem.enabled !== false },
   debug: { enabled: ledger.debug.enabled !== false, users },
-  codes: {},
-  hashes: {},
+  codes,
+  hashes,
  };
-
- const seenIds = new Set();
- const seenCodes = new Set();
- const parsedEntries = [];
- for (const e of ledger.entries || []) {
-  if (!isPlainObject(e)) die("台账损坏：entries 中包含非对象项");
-  const code = normalizeCode(e.code);
-  if (!code) die("台账损坏：存在空兑换码条目");
-  if (seenCodes.has(code)) die("台账存在重复兑换码：" + code);
-  seenCodes.add(code);
-
-  let id;
-  if (e.kind === "private") {
-   assertPrivateIdSafe(e.id, code);
-   id = e.id.trim();
-  } else {
-   id = typeof e.id === "string" && e.id.trim() ? e.id.trim() : code;
-  }
-  const nid = normalizeCode(id);
-  if (seenIds.has(nid)) die("台账存在重复活动 ID（不区分大小写）：" + id);
-  seenIds.add(nid);
-  parsedEntries.push({ e, code, id, nid });
- }
-
- // 统一交叉冲突检查：任意条目的码不得与另一条记录的活动 ID 相同（防止停用/查找歧义）
- for (const item of parsedEntries) {
-  for (const other of parsedEntries) {
-   if (other === item) continue;
-   if (item.code === other.nid) {
-    die(`台账存在码与活动 ID 交叉冲突：条目 ${item.id} 的码与条目 ${other.id} 的 ID 相同`);
-   }
-  }
- }
-
- for (const { e, code, id } of parsedEntries) {
-  if (!Array.isArray(e.items) || e.items.length === 0) die("条目 " + id + " 缺少有效奖品项 items");
-  if (e.expire !== null && e.expire !== undefined) {
-   if (!validateExpireString(e.expire)) die("条目 " + id + " 的 expire 非法：" + e.expire);
-  }
-  let normUid = undefined;
-  if (e.uid !== null && e.uid !== undefined) {
-   const arr = Array.isArray(e.uid) ? e.uid : [e.uid];
-   if (arr.length === 0) die("条目 " + id + " 的 uid 不能为空数组");
-   const normList = [];
-   for (const u of arr) {
-    const nu = normalizeUidStrict(u);
-    if (!nu) die("条目 " + id + " 包含非法 uid：" + u);
-    normList.push(nu);
-   }
-   const uniq = [...new Set(normList)];
-   normUid = uniq.length === 1 ? uniq[0] : uniq;
-  }
-
-  const payload = { id, items: e.items };
-  if (e.expire !== null && e.expire !== undefined) payload.expire = e.expire.trim();
-  if (normUid !== undefined) payload.uid = normUid;
-  if (e.disabled) payload.enabled = false;
-  if (e.kind === "private") {
-   out.hashes[sha256(out.salt + code)] = payload;
-  } else {
-   out.codes[code] = payload;
-  }
- }
- return out;
 }
 
 function runGameAlgo(args) {
@@ -593,7 +681,7 @@ function main() {
 
  if (cmd === "pull") {
   assertMaxPos(pos, 0);
-  const ledger = loadLedger({ required: false });
+  const ledger = loadLedger({ required: false, validateEntries: false });
   const fileName = (ledger && ledger.fileName) || REMOTE_NAME;
   ensureGaIgnore();
   const tmpDir = path.join(GA_DIR, "pull-tmp");
@@ -610,7 +698,7 @@ function main() {
 
  if (cmd === "list" || (cmd === "admin" && (pos[0] === "list" || !pos[0]))) {
   assertMaxPos(pos, cmd === "admin" ? 1 : 0);
-  const ledger = loadLedger({ required: false });
+  const ledger = loadLedger({ required: false, validateEntries: false });
   if (!ledger) {
    die("找不到本机台账 " + LEDGER_PATH + "（新项目先执行 init，或先 pull 查看线上配置）");
   }
@@ -640,7 +728,9 @@ function main() {
   return;
  }
 
- const ledger = loadLedger({ required: true });
+ // del / edit 允许先加载清理坏条目（仍校验顶层结构），其余修改/发布命令一律先校验全部条目完整性
+ const validateEntries = !(cmd === "del" || cmd === "delete" || cmd === "rm" || cmd === "edit");
+ const ledger = loadLedger({ required: true, validateEntries });
 
  if (cmd === "global") {
   assertMaxPos(pos, 1, "用法：global on|off [--publish]");
@@ -670,6 +760,7 @@ function main() {
     die("--count 必须是 1 到 500 的正整数：" + flags.count);
    }
    if (!isPrivate && parsedCount > 1) die("批量生成 --count 仅支持私发码（请加 --private）");
+   if (flags.code !== undefined && parsedCount > 1) die("批量生成 --count > 1 时不能同时指定 --code");
    count = parsedCount;
   }
   if (flags.id !== undefined && (flags.id === true || !String(flags.id).trim())) {
@@ -721,6 +812,7 @@ function main() {
   if (flags.expire !== undefined) e.expire = parseExpire(flags.expire);
   if (flags.uid !== undefined) e.uid = parseUids(flags.uid);
   if (flags.note !== undefined) e.note = flags.note === true ? die("--note 缺少内容") : String(flags.note);
+  validateEntriesAndBuild(ledger.entries, ledger.salt);
   saveLedger(ledger);
   console.log(`[redeem] 已修改 ${e.code} (id=${e.id}) → ${formatItems(e.items)}${e.expire ? " 截止:" + e.expire : " 长期"}`);
   if (doPublish) publishLedger(ledger);
