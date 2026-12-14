@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // GameAlgo 远程兑换码与调试权限（身份 + 状态双重核验）管理工具，不进游戏包。
-// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（自动生成 .gamealgo/.gitignore 全忽略）；
+// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（自动确保 .gamealgo/.gitignore 忽略明文）；
 // 发布时自动剥离 note 并把私发码转为 SHA-256 哈希，生成 .gamealgo/redeem.json 推上 GameAlgo 服务器。
 "use strict";
 
@@ -41,6 +41,10 @@ function die(msg) {
  process.exit(1);
 }
 
+function isPlainObject(v) {
+ return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
 function nowIso8() {
  const d = new Date(Date.now() + 8 * 3600 * 1000);
  return d.toISOString().replace(/\.\d{3}Z$/, "+08:00");
@@ -70,7 +74,7 @@ function normalizeUidStrict(u) {
  const s = u.trim();
  if (!s) return "";
  if (/^-?\d+$/.test(s)) return s;
- if (/^-?[\d.eE+-]+$/.test(s)) {
+ if (/^-?(?:\d+\.\d*|\d+\.?\d*[eE][+-]?\d+|\.\d+(?:[eE][+-]?\d+)?)$/.test(s)) {
   const n = Number(s);
   if (!Number.isFinite(n) || !Number.isInteger(n)) return null;
   return String(n);
@@ -113,7 +117,8 @@ function parseUids(v) {
 }
 
 function validateExpireString(s) {
- const m = String(s || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2}):(\d{2}))?$/);
+ if (typeof s !== "string") return false;
+ const m = s.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?$/);
  if (!m) return false;
  const y = parseInt(m[1], 10);
  const mo = parseInt(m[2], 10);
@@ -187,6 +192,13 @@ function ensureGaIgnore() {
  fs.mkdirSync(GA_DIR, { recursive: true });
  if (!fs.existsSync(GITIGNORE_PATH)) {
   fs.writeFileSync(GITIGNORE_PATH, "*\n", "utf8");
+  return;
+ }
+ const content = fs.readFileSync(GITIGNORE_PATH, "utf8");
+ const lines = content.split(/\r?\n/).map(l => l.trim());
+ if (!lines.includes("*") && !lines.includes("redeem-ledger.json") && !lines.includes("/redeem-ledger.json")) {
+  const sep = content.endsWith("\n") || content === "" ? "" : "\n";
+  fs.writeFileSync(GITIGNORE_PATH, content + sep + "redeem-ledger.json\n", "utf8");
  }
 }
 
@@ -208,52 +220,98 @@ function loadLedger(opts = {}) {
   }
   return null;
  }
- const data = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
- data.version = Number.isInteger(data.version) && data.version > 0 ? data.version : 1;
+ let data;
+ try {
+  data = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
+ } catch (e) {
+  die("台账 JSON 解析失败：" + e.message);
+ }
+ if (!isPlainObject(data)) die("台账损坏：根节点必须是 JSON 对象");
+ const hasKnown = ["version", "entries", "redeem", "debug", "admins", "disabledAdmins", "redeemEnabled"]
+  .some(k => Object.prototype.hasOwnProperty.call(data, k));
+ if (!hasKnown) die("台账为空对象或缺少必需结构字段，拒绝按空配置继续操作");
+
+ if (data.version !== undefined && (!Number.isInteger(data.version) || data.version < 1)) {
+  die("台账损坏：version 必须是正整数");
+ }
+ data.version = data.version || 1;
+ if (data.fileName !== undefined && (typeof data.fileName !== "string" || !data.fileName.trim())) {
+  die("台账损坏：fileName 必须是非空字符串");
+ }
  data.fileName = data.fileName || REMOTE_NAME;
+ if (data.salt !== undefined && typeof data.salt !== "string") {
+  die("台账损坏：salt 必须是字符串");
+ }
  data.salt = typeof data.salt === "string" ? data.salt : "sumeru-redeem-v1:";
 
- if (!data.redeem || typeof data.redeem !== "object") {
+ if (data.redeemEnabled !== undefined && typeof data.redeemEnabled !== "boolean") {
+  die("台账损坏：redeemEnabled 必须是布尔值");
+ }
+ if (data.redeem !== undefined) {
+  if (!isPlainObject(data.redeem)) die("台账损坏：redeem 必须是对象");
+  if (data.redeem.enabled !== undefined && typeof data.redeem.enabled !== "boolean") {
+   die("台账损坏：redeem.enabled 必须是布尔值");
+  }
+  data.redeem = { enabled: data.redeem.enabled !== undefined ? data.redeem.enabled : (data.redeemEnabled !== false) };
+ } else {
   data.redeem = { enabled: data.redeemEnabled !== false };
- } else if (typeof data.redeem.enabled !== "boolean") {
-  data.redeem.enabled = data.redeemEnabled !== false;
  }
  delete data.redeemEnabled;
 
- data.debug = data.debug && typeof data.debug === "object" ? data.debug : { enabled: true, users: {} };
- if (typeof data.debug.enabled !== "boolean") data.debug.enabled = true;
- if (!data.debug.users || typeof data.debug.users !== "object") data.debug.users = {};
+ if (data.debug !== undefined) {
+  if (!isPlainObject(data.debug)) die("台账损坏：debug 必须是对象");
+  if (data.debug.enabled !== undefined && typeof data.debug.enabled !== "boolean") {
+   die("台账损坏：debug.enabled 必须是布尔值");
+  }
+  if (data.debug.users !== undefined && !isPlainObject(data.debug.users)) {
+   die("台账损坏：debug.users 必须是对象");
+  }
+  data.debug = { enabled: data.debug.enabled !== false, users: data.debug.users || {} };
+ } else {
+  data.debug = { enabled: true, users: {} };
+ }
 
- // 先规整已有 users（保留显式布尔 false），再迁移旧版扁平 admins / disabledAdmins，防止旧 admins 覆盖 users[uid]=false。
+ // 先规整已有 users（保留显式布尔 false，拒绝畸形类型），再迁移旧版扁平 admins / disabledAdmins。
  const normUsers = {};
  for (const [rawUid, rule] of Object.entries(data.debug.users)) {
   const uid = normalizeUidStrict(rawUid);
-  if (!uid) continue;
+  if (!uid) die("台账损坏：debug.users 包含非法 UID：" + rawUid);
   if (typeof rule === "boolean") {
    normUsers[uid] = { enabled: rule, flags: { panel: true }, note: "" };
-  } else if (rule && typeof rule === "object") {
-   normUsers[uid] = { ...rule, enabled: rule.enabled === true };
+  } else if (isPlainObject(rule)) {
+   if (typeof rule.enabled !== "boolean") die("台账损坏：调试账号 " + uid + " 缺少布尔型 enabled");
+   normUsers[uid] = { ...rule, enabled: rule.enabled };
+  } else {
+   die("台账损坏：调试账号 " + uid + " 规则类型无效");
   }
  }
  data.debug.users = normUsers;
 
- if (Array.isArray(data.admins)) {
+ if (data.admins !== undefined) {
+  if (!Array.isArray(data.admins)) die("台账损坏：admins 必须是数组");
   for (const raw of data.admins) {
    const uid = normalizeUidStrict(raw);
-   if (uid && !Object.prototype.hasOwnProperty.call(data.debug.users, uid)) {
+   if (!uid) die("台账损坏：admins 包含非法 UID：" + raw);
+   if (!Object.prototype.hasOwnProperty.call(data.debug.users, uid)) {
     data.debug.users[uid] = { enabled: true, flags: { panel: true }, note: "" };
    }
   }
   delete data.admins;
  }
- if (Array.isArray(data.disabledAdmins)) {
+ if (data.disabledAdmins !== undefined) {
+  if (!Array.isArray(data.disabledAdmins)) die("台账损坏：disabledAdmins 必须是数组");
   for (const raw of data.disabledAdmins) {
    const uid = normalizeUidStrict(raw);
-   if (uid) data.debug.users[uid] = { ...(data.debug.users[uid] || { flags: { panel: true }, note: "" }), enabled: false };
+   if (!uid) die("台账损坏：disabledAdmins 包含非法 UID：" + raw);
+   data.debug.users[uid] = { ...(data.debug.users[uid] || { flags: { panel: true }, note: "" }), enabled: false };
   }
   delete data.disabledAdmins;
  }
- data.entries = Array.isArray(data.entries) ? data.entries : [];
+
+ if (data.entries !== undefined && !Array.isArray(data.entries)) {
+  die("台账损坏：entries 必须是数组");
+ }
+ data.entries = data.entries || [];
  return data;
 }
 
@@ -265,7 +323,23 @@ function saveLedger(ledger, opts = {}) {
  fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + "\n", "utf8");
 }
 
-function genPrivateId(ledger) {
+function assertPrivateIdSafe(id, code) {
+ if (typeof id !== "string" || !id.trim()) {
+  die("私发码缺少独立活动 ID，拒绝导出以免泄露明文码");
+ }
+ const nid = normalizeCode(id);
+ if (nid === code) {
+  die("私发码的活动 ID 不能与明文码相同，拒绝导出：" + id);
+ }
+ if (code.length >= 4 && nid.includes(code)) {
+  die("私发码的活动 ID 不能包含完整兑换码，拒绝导出：" + id);
+ }
+ if (code.length >= 5 && nid.includes(code.slice(0, 5))) {
+  die("私发码的活动 ID 包含兑换码前 5 位前缀（旧格式泄露风险），拒绝导出：" + id);
+ }
+}
+
+function genPrivateId(ledger, code) {
  const day = nowIso8().slice(0, 10).replace(/-/g, "");
  const used = new Set();
  for (const e of ledger.entries || []) {
@@ -274,12 +348,15 @@ function genPrivateId(ledger) {
  }
  for (let i = 0; i < 64; i++) {
   const cand = "priv_" + day + "_" + crypto.randomBytes(4).toString("hex");
-  if (!used.has(normalizeCode(cand))) return cand;
+  const nc = normalizeCode(cand);
+  if (used.has(nc)) continue;
+  if (code && ((code.length >= 4 && nc.includes(code)) || (code.length >= 5 && nc.includes(code.slice(0, 5))))) continue;
+  return cand;
  }
  die("无法生成唯一私发活动 ID");
 }
 
-// 构造发布到 GameAlgo 的线上 JSON：剥离所有 note，私发码仅写 SHA-256 哈希，禁止任何明文码段进入私发 ID。
+// 构造发布到 GameAlgo 的线上 JSON：剥离所有 note，私发码仅写 SHA-256 哈希，禁止任何明文码/前缀泄露与码/ID 交叉冲突。
 function buildRemote(ledger) {
  const users = {};
  for (const [rawUid, rule] of Object.entries(ledger.debug.users || {})) {
@@ -287,9 +364,9 @@ function buildRemote(ledger) {
   if (!uid || !rule) continue;
   const pub = { enabled: rule.enabled === true };
   if (rule.flags && Object.keys(rule.flags).length > 0) pub.flags = rule.flags;
-  if (rule.expire) {
+  if (rule.expire !== undefined && rule.expire !== null) {
    if (!validateExpireString(rule.expire)) die("调试账号 " + uid + " 的 expire 非法：" + rule.expire);
-   pub.expire = rule.expire;
+   pub.expire = rule.expire.trim();
   }
   users[uid] = pub;
  }
@@ -301,44 +378,62 @@ function buildRemote(ledger) {
   codes: {},
   hashes: {},
  };
+
  const seenIds = new Set();
  const seenCodes = new Set();
+ const parsedEntries = [];
  for (const e of ledger.entries || []) {
+  if (!isPlainObject(e)) die("台账损坏：entries 中包含非对象项");
   const code = normalizeCode(e.code);
-  if (!code) continue;
+  if (!code) die("台账损坏：存在空兑换码条目");
   if (seenCodes.has(code)) die("台账存在重复兑换码：" + code);
   seenCodes.add(code);
 
   let id;
   if (e.kind === "private") {
-   if (typeof e.id !== "string" || !e.id.trim()) {
-    die("私发码缺少独立活动 ID，拒绝导出以免泄露明文码");
-   }
+   assertPrivateIdSafe(e.id, code);
    id = e.id.trim();
-   if (normalizeCode(id) === code) {
-    die("私发码的活动 ID 不能与明文码相同，拒绝导出：" + id);
-   }
   } else {
    id = typeof e.id === "string" && e.id.trim() ? e.id.trim() : code;
   }
   const nid = normalizeCode(id);
   if (seenIds.has(nid)) die("台账存在重复活动 ID（不区分大小写）：" + id);
   seenIds.add(nid);
+  parsedEntries.push({ e, code, id, nid });
+ }
 
-  if (e.expire !== null && e.expire !== undefined && e.expire !== "") {
+ // 统一交叉冲突检查：任意条目的码不得与另一条记录的活动 ID 相同（防止停用/查找歧义）
+ for (const item of parsedEntries) {
+  for (const other of parsedEntries) {
+   if (other === item) continue;
+   if (item.code === other.nid) {
+    die(`台账存在码与活动 ID 交叉冲突：条目 ${item.id} 的码与条目 ${other.id} 的 ID 相同`);
+   }
+  }
+ }
+
+ for (const { e, code, id } of parsedEntries) {
+  if (!Array.isArray(e.items) || e.items.length === 0) die("条目 " + id + " 缺少有效奖品项 items");
+  if (e.expire !== null && e.expire !== undefined) {
    if (!validateExpireString(e.expire)) die("条目 " + id + " 的 expire 非法：" + e.expire);
   }
+  let normUid = undefined;
   if (e.uid !== null && e.uid !== undefined) {
    const arr = Array.isArray(e.uid) ? e.uid : [e.uid];
    if (arr.length === 0) die("条目 " + id + " 的 uid 不能为空数组");
+   const normList = [];
    for (const u of arr) {
-    if (!normalizeUidStrict(u)) die("条目 " + id + " 包含非法 uid：" + u);
+    const nu = normalizeUidStrict(u);
+    if (!nu) die("条目 " + id + " 包含非法 uid：" + u);
+    normList.push(nu);
    }
+   const uniq = [...new Set(normList)];
+   normUid = uniq.length === 1 ? uniq[0] : uniq;
   }
 
   const payload = { id, items: e.items };
-  if (e.expire) payload.expire = e.expire;
-  if (e.uid) payload.uid = e.uid;
+  if (e.expire !== null && e.expire !== undefined) payload.expire = e.expire.trim();
+  if (normUid !== undefined) payload.uid = normUid;
   if (e.disabled) payload.enabled = false;
   if (e.kind === "private") {
    out.hashes[sha256(out.salt + code)] = payload;
@@ -394,6 +489,9 @@ function parseFlags(argv, cmd) {
     const list = [...allowed].map(k => "--" + k).join(" ");
     die(`命令 ${cmd} 不支持参数 --${key}${list ? "（可用：" + list + "）" : ""}`);
    }
+   if (Object.prototype.hasOwnProperty.call(flags, key)) {
+    die(`参数重复：--${key}`);
+   }
    if (eq > 0) {
     flags[key] = a.slice(eq + 1);
    } else if (BOOL_FLAGS.has(key)) {
@@ -410,6 +508,13 @@ function parseFlags(argv, cmd) {
  return { pos, flags };
 }
 
+function assertMaxPos(pos, max, hint) {
+ if (pos.length > max) {
+  const extra = pos.slice(max).join(" ");
+  die(`存在多余的位置参数 "${extra}"（布尔参数请使用等号写法如 --publish=false${hint ? "；" + hint : ""}）`);
+ }
+}
+
 function findEntry(ledger, target) {
  const q = normalizeCode(target);
  const raw = String(target || "").trim();
@@ -417,9 +522,7 @@ function findEntry(ledger, target) {
  const matches = ledger.entries.filter(e => e.id === raw || normalizeCode(e.id) === q || normalizeCode(e.code) === q);
  if (matches.length === 0) return null;
  if (matches.length === 1) return matches[0];
- const exactId = matches.filter(e => e.id === raw);
- if (exactId.length === 1) return exactId[0];
- die("目标 \"" + target + "\" 命中多条记录，请使用精确活动 ID：" + matches.map(m => m.id).join(", "));
+ die("目标 \"" + target + "\" 存在歧义，命中多条记录，请先清理冲突或改用唯一标识：" + matches.map(m => `${m.id}(code=${m.code})`).join(", "));
 }
 
 function showAdmins(ledger) {
@@ -475,10 +578,12 @@ function main() {
  const doPublish = parseBoolFlag(flags.publish, "publish");
 
  if (cmd === "init") {
+  assertMaxPos(pos, 0);
   const force = parseBoolFlag(flags.force, "force");
   if (fs.existsSync(LEDGER_PATH) && !force) {
    die("台账已存在：" + LEDGER_PATH + "（如需重置请显式加 --force）");
   }
+  if (flags.file === true) die("--file 缺少文件名");
   const fileName = typeof flags.file === "string" && flags.file.trim() ? flags.file.trim() : REMOTE_NAME;
   const ledger = createEmptyLedger(fileName);
   saveLedger(ledger, { bumpVersion: false });
@@ -487,6 +592,7 @@ function main() {
  }
 
  if (cmd === "pull") {
+  assertMaxPos(pos, 0);
   const ledger = loadLedger({ required: false });
   const fileName = (ledger && ledger.fileName) || REMOTE_NAME;
   ensureGaIgnore();
@@ -503,6 +609,7 @@ function main() {
  }
 
  if (cmd === "list" || (cmd === "admin" && (pos[0] === "list" || !pos[0]))) {
+  assertMaxPos(pos, cmd === "admin" ? 1 : 0);
   const ledger = loadLedger({ required: false });
   if (!ledger) {
    die("找不到本机台账 " + LEDGER_PATH + "（新项目先执行 init，或先 pull 查看线上配置）");
@@ -521,7 +628,7 @@ function main() {
    for (const e of list) {
     const st = e.disabled ? "[停用]" : "[生效]";
     const exp = e.expire ? " 截止:" + e.expire : " 长期";
-    const uid = e.uid ? " 限号:" + (Array.isArray(e.uid) ? e.uid.join(",") : e.uid) : "";
+    const uid = e.uid !== null && e.uid !== undefined ? " 限号:" + (Array.isArray(e.uid) ? e.uid.join(",") : e.uid) : "";
     const note = e.note ? " 备注:" + e.note : "";
     console.log(`  ${st} ${e.code} (id=${e.id}) → ${formatItems(e.items)}${exp}${uid}${note}`);
    }
@@ -536,6 +643,7 @@ function main() {
  const ledger = loadLedger({ required: true });
 
  if (cmd === "global") {
+  assertMaxPos(pos, 1, "用法：global on|off [--publish]");
   const mode = pos[0];
   if (mode !== "on" && mode !== "off") die("用法：global on|off [--publish]");
   ledger.redeem.enabled = mode === "on";
@@ -546,6 +654,7 @@ function main() {
  }
 
  if (cmd === "add") {
+  assertMaxPos(pos, 0);
   const privateFlag = parseBoolFlag(flags.private, "private");
   const isPrivate = privateFlag || (!flags.code && flags.count !== undefined);
   const items = parseItems(flags.items);
@@ -554,9 +663,11 @@ function main() {
   const note = flags.note === undefined ? "" : (flags.note === true ? die("--note 缺少内容") : String(flags.note));
   let count = 1;
   if (flags.count !== undefined) {
-   const parsedCount = parseInt(String(flags.count), 10);
+   const cs = String(flags.count).trim();
+   if (!/^\d+$/.test(cs)) die("--count 必须是 1 到 500 的正整数：" + flags.count);
+   const parsedCount = parseInt(cs, 10);
    if (!Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > 500) {
-    die("--count 必须是 1 到 500 的整数");
+    die("--count 必须是 1 到 500 的正整数：" + flags.count);
    }
    if (!isPrivate && parsedCount > 1) die("批量生成 --count 仅支持私发码（请加 --private）");
    count = parsedCount;
@@ -579,12 +690,10 @@ function main() {
     const baseId = flags.id.trim();
     id = count > 1 ? baseId + "_" + (i + 1) : baseId;
    } else {
-    id = isPrivate ? genPrivateId(ledger) : code;
+    id = isPrivate ? genPrivateId(ledger, code) : code;
    }
+   if (isPrivate) assertPrivateIdSafe(id, code);
    const nid = normalizeCode(id);
-   if (isPrivate && nid === code) {
-    die("私发码的 --id 不能与兑换码明文相同，以免泄露码：" + id);
-   }
    if (ledger.entries.some(e => normalizeCode(e.id) === nid || normalizeCode(e.code) === nid)) {
     die("活动 ID 已存在或与已有兑换码冲突（不区分大小写）：" + id);
    }
@@ -595,7 +704,7 @@ function main() {
   saveLedger(ledger);
   console.log("[redeem] 新增 " + created.length + " 条" + (isPrivate ? "私发哈希码" : "公开码") + "：");
   for (const e of created) {
-   console.log(`  ${e.code}  (id=${e.id}) → ${formatItems(e.items)}${e.expire ? "  截止:" + e.expire : "  长期"}${e.uid ? "  限号:" + (Array.isArray(e.uid) ? e.uid.join(",") : e.uid) : ""}`);
+   console.log(`  ${e.code}  (id=${e.id}) → ${formatItems(e.items)}${e.expire ? "  截止:" + e.expire : "  长期"}${e.uid !== null && e.uid !== undefined ? "  限号:" + (Array.isArray(e.uid) ? e.uid.join(",") : e.uid) : ""}`);
   }
   if (doPublish) publishLedger(ledger);
   else console.log("[redeem] 尚未推送线上，确认后执行：node dev/sumeru/gamealgo/redeem.js publish");
@@ -603,6 +712,7 @@ function main() {
  }
 
  if (cmd === "edit") {
+  assertMaxPos(pos, 1, "用法：edit <码或id> [--items ...] [--expire <日期|none>] [--uid <id|none>] [--note ...]");
   const target = pos[0];
   if (!target) die("用法：edit <码或id> [--items ...] [--expire <日期|none>] [--uid <id|none>] [--note ...]");
   const e = findEntry(ledger, target);
@@ -618,6 +728,7 @@ function main() {
  }
 
  if (cmd === "disable" || cmd === "enable") {
+  assertMaxPos(pos, 1, "用法：" + cmd + " <码或id> [--publish]");
   const target = pos[0];
   if (!target) die("用法：" + cmd + " <码或id> [--publish]");
   const e = findEntry(ledger, target);
@@ -630,6 +741,7 @@ function main() {
  }
 
  if (cmd === "del" || cmd === "delete" || cmd === "rm") {
+  assertMaxPos(pos, 1, "用法：del <码或id> [--publish]");
   const target = pos[0];
   if (!target) die("用法：del <码或id> [--publish]");
   const e = findEntry(ledger, target);
@@ -643,6 +755,7 @@ function main() {
 
  if (cmd === "admin") {
   const sub = pos[0];
+  assertMaxPos(pos, 2, "用法：admin global|add|on|off|del <参数> [--publish]");
   if (sub === "global") {
    const mode = pos[1];
    if (mode !== "on" && mode !== "off") die("用法：admin global on|off [--publish]");
@@ -690,6 +803,7 @@ function main() {
  }
 
  if (cmd === "publish") {
+  assertMaxPos(pos, 0);
   saveLedger(ledger);
   publishLedger(ledger);
   return;

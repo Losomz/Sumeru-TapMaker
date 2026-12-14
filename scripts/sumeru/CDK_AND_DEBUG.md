@@ -39,6 +39,7 @@ arch:RegisterModel("Meta",Meta)
 ```
 
 > 说明：
+> - 自定义 `remoteFile` 时，本机台账需用 `node dev/sumeru/gamealgo/redeem.js init --file <文件名>` 保持一致；`release.js` 的自动发现要求项目已建 `dev/release.json` 与已绑定的 `.project/project.json`；
 > - 使用框架标准 `TelemetryKit.Init` 的新项目，`Meta.Setup(AppMeta)` 会自动桥接 `TelemetryKit.FetchConfigFile` / `GetConfigFile` / `Ready`，无需额外配置；
 > - 如果老项目已有自建 `Telemetry.lua`，请在 SDK `GameAlgo.Init(...)` 成功之后调用一次 `TelemetryKit.UseSdk(GA, cfg)` 即可接入同一套远程配置与 `_redeem` 埋点；
 > - 存档 Schema 中，`player.redeemed` 必须用 `SaveKit.map(false)`（或混入 `Meta.PlayerSchema()`），不能用普通空表 `{}`（否则 `SaveKit` 编解码会丢动态键）；`sync = CloudSync.Schema()` 位于存档根级（`root.sync`）。
@@ -53,39 +54,55 @@ arch:RegisterModel("Meta",Meta)
 -- scripts/game/systems/Redeem.lua
 local RedeemKit=require("sumeru.toolkit.redeemkit")
 local Redeem={}
+local ABSENT={}
 
 function Redeem.Grant(p,items)
  local prevD,prevG=p.diamond,p.gold
  local prevItems={}
- local text=RedeemKit.Grant(items,{
+ local function undo()
+  p.diamond,p.gold=prevD,prevG
+  for id,old in pairs(prevItems) do
+   if old==ABSENT then p.items[id]=nil else p.items[id]=old end
+  end
+ end
+ local ok,text=pcall(RedeemKit.Grant,items,{
   ["钻石"]=function(n) p.diamond=math.max(0,p.diamond+n) end,
   ["金币"]=function(n) p.gold=math.max(0,p.gold+n);return n>0 and (n.." 金币") or ("金币 "..n) end,
   default=function(name,n,q)
    local id=lookupItemId(name)    -- 按本游戏物品表把中文显示名映成道具 ID
    if not id then return false end
-   if prevItems[id]==nil then prevItems[id]=p.items[id] or false end
+   if prevItems[id]==nil then
+    local cur=p.items[id]
+    prevItems[id]=cur==nil and ABSENT or cur
+   end
    addItem(p,id,n,q)              -- 支持正数发放、负数扣减（保底到 0）与可选品质 q
    return true
   end,
  })
- local undo=function()
-  p.diamond,p.gold=prevD,prevG
-  for id,old in pairs(prevItems) do p.items[id]=old==false and nil or old end
- end
+ if not ok then undo();error(text,0) end
+ if not text then return nil end
  return text,undo
 end
 
 return Redeem
 ```
 
-在 `App` 中用**一键工厂 + 完整闭环**接入（`guard` 防止异步兑换在途时因云存档/清档切换而串发到新档；`save` 返回写盘结果，失败自动回滚；`App:Update(dt)` 顺带推进 `self.redeem:Update(dt)` 超时保护）：
+在 `App` 中用**一键工厂 + 完整闭环**接入（`guard` 防止异步兑换在途时因云存档/清档切换而串发到新档；`save` 返回写盘结果，失败时框架调用 `undo` 回滚资产并撤销已领标记——若业务未返回 `undo`，框架只能回滚已领标记，无法撤销业务自己改过的资产；`App:Update(dt)` 顺带推进 `self.redeem:Update(dt)` 超时保护）：
 
 ```lua
--- 初始化（自动接好 Meta.RedeemRemote()、Env.IsDev() 测试账号与 cjson）
 local RedeemKit=require("sumeru.toolkit.redeemkit")
 local Redeem=require("game.systems.Redeem")
-self.saveGen=0
-self.redeem=RedeemKit.ForMeta({clientId="",codes={},redeemed=function() return self.p.redeemed end})
+
+function App:InitRedeem()
+ self.saveGen=0
+ self.redeem=RedeemKit.ForMeta({clientId="",codes={},redeemed=function() return self.p.redeemed end})
+end
+
+-- 每次切换存档（云存档覆盖 / 清档重建）务必递增 saveGen，拦截在途异步兑换
+function App:OnSaveSwapped(newPlayer)
+ self.saveGen=(self.saveGen or 0)+1
+ self.p=newPlayer
+end
 
 -- 触发兑换（自动核验 → 切档保护 → 发奖 → 标记已领 → 存档（失败回滚）→ 音效 → 提示 → TelemetryKit.Redeem 上报 _redeem）
 function App:Redeem(code,onDone)

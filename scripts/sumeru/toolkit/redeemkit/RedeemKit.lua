@@ -72,14 +72,20 @@ function RedeemKit.Normalize(code) return (tostring(code or ""):gsub("%s+","")) 
 
 local function globalJson() local ok,v=pcall(function() return cjson end);return ok and v or nil end
 
--- 解析远程配置（字符串按 JSON 解，表直接返回）；无效返回 nil。
+-- 校验是否为结构合法的远程配置对象（拒绝数组如 [1] 以及无任何已知配置段的对象如 {"other":1}）。
+local function isRemoteDoc(t)
+ if type(t)~="table" or t[1]~=nil then return false end
+ return t.codes~=nil or t.hashes~=nil or t.debug~=nil or t.redeem~=nil or t.admins~=nil or t.disabledAdmins~=nil or t.redeemEnabled~=nil
+end
+
+-- 解析远程配置（字符串按 JSON 解，表直接校验）；结构不合法返回 nil。
 function RedeemKit.ParseRemote(raw,json)
- if type(raw)=="table" then return raw end
+ if type(raw)=="table" then return isRemoteDoc(raw) and raw or nil end
  if type(raw)~="string" or raw=="" then return nil end
  local j=json or globalJson()
  if not j or type(j.decode)~="function" then return nil end
  local ok,t=pcall(j.decode,raw)
- return ok and type(t)=="table" and t or nil
+ return ok and isRemoteDoc(t) and t or nil
 end
 
 -- 默认服务器时间：有 Maker common.get_server_time() 且有效时优先用（防改手机时间绕过期），否则退回 now()。
@@ -188,13 +194,16 @@ function RedeemKit:fail_(callback,key,detail)
  call(callback,false,{code=key,message=self:message_(key),detail=detail})
 end
 
+-- 若调用方显式配置了 redeemed 存储提供者，读取抛错或未返回表时严禁回退内存 localUsed，直接返回 nil,false 拒绝发奖。
 function RedeemKit:readUsed_()
- if type(self.redeemed)=="function" then
+ if self.redeemed~=nil then
+  if type(self.redeemed)~="function" then return nil,false end
   local ok,u=pcall(self.redeemed)
-  if ok and type(u)=="table" then return u end
-  if not ok then print("[RedeemKit] redeemed 回调出错："..tostring(u)) end
+  if ok and type(u)=="table" then return u,true end
+  print("[RedeemKit] redeemed 回调异常："..tostring(u))
+  return nil,false
  end
- return self.localUsed
+ return self.localUsed,true
 end
 
 function RedeemKit:readUserId_()
@@ -266,20 +275,29 @@ function RedeemKit:send_(body,done)
  if not ok then done(0,nil,tostring(err)) end
 end
 
-local function makeMarkPair(self,rid,useSimulated)
+-- 将一次兑换的已领标记读写固定在同一张表上，且用 pcall 保护只读代理表写入异常。
+local function makeMarkPair(targetUsed,rid)
  local committed=false
  local prev=nil
  local function commit()
   if committed then return true end
-  local u=useSimulated and self.simulated or self:readUsed_()
-  if u[rid] then return false end
-  prev=u[rid];u[rid]=true;committed=true
+  local okRead,already=pcall(function() return targetUsed[rid] end)
+  if not okRead then return false,"read_error" end
+  if already then return false,"duplicate" end
+  prev=already
+  local okWrite,werr=pcall(function() targetUsed[rid]=true end)
+  if not okWrite then
+   print("[RedeemKit] 写入已领标记失败："..tostring(werr))
+   return false,"write_error"
+  end
+  committed=true
   return true
  end
  local function rollback()
   if not committed then return end
-  local u=useSimulated and self.simulated or self:readUsed_()
-  u[rid]=prev;committed=false
+  local okWrite,werr=pcall(function() targetUsed[rid]=prev end)
+  if not okWrite then print("[RedeemKit] 回滚已领标记失败："..tostring(werr)) end
+  committed=false
  end
  return commit,rollback
 end
@@ -290,25 +308,30 @@ function RedeemKit:simulate_(code,deferCommit,callback)
  print("[RedeemKit] 模拟兑换（没配 Client ID，不连 TapTap）："..code)
  local items={}
  for i,it in ipairs(self.simulateItems) do items[i]={name=it.name,number=it.number} end
- local commit,rollback=makeMarkPair(self,code,true)
+ local commit,rollback=makeMarkPair(self.simulated,code)
  if deferCommit then
   return call(callback,true,{activityId="simulate",items=items,_commit=commit,_rollback=rollback})
  end
- commit()
+ local okMark,reason=commit()
+ if not okMark then return self:fail_(callback,reason=="duplicate" and 100025 or "other",reason) end
  if not call(callback,true,{activityId="simulate",items=items}) then rollback() end
 end
 
 -- 内置码：本地发奖，码记进 redeemed() 的表（游戏随后存档），同一个存档再兑就是「已经领过了」。activityId 是码本身。
 function RedeemKit:local_(key,deferCommit,callback)
- local used=self:readUsed_()
- if used[key] then return self:fail_(callback,100025) end
+ local used,usedOk=self:readUsed_()
+ if not usedOk then return self:fail_(callback,"other","redeemed unavailable") end
+ local okRead,already=pcall(function() return used[key] end)
+ if not okRead then return self:fail_(callback,"other","redeemed unreadable") end
+ if already then return self:fail_(callback,100025) end
  local items=extractItems(self.codes[key],true)
  if #items==0 then return self:fail_(callback,"invalid") end
- local commit,rollback=makeMarkPair(self,key,false)
+ local commit,rollback=makeMarkPair(used,key)
  if deferCommit then
   return call(callback,true,{activityId=key,items=items,_commit=commit,_rollback=rollback})
  end
- commit()
+ local okMark,reason=commit()
+ if not okMark then return self:fail_(callback,reason=="duplicate" and 100025 or "other",reason) end
  if not call(callback,true,{activityId=key,items=items}) then rollback() end
 end
 
@@ -374,6 +397,22 @@ local function allowedUids(u)
  return nil,false
 end
 
+-- 供 MetaKit.RemoteSummary 共享的远程条目有效性判断（状态、限号、过期、奖品与运行时口径一致）。
+function RedeemKit.IsActiveEntry(entry,nowTs,tz)
+ if type(entry)~="table" then return false end
+ if entry[1]~=nil then entry={items=entry} end
+ if entry.disabled~=nil and type(entry.disabled)~="boolean" then return false end
+ if entry.enabled~=nil and type(entry.enabled)~="boolean" then return false end
+ if entry.disabled==true or entry.enabled==false then return false end
+ local _,uidOk=allowedUids(entry.uid)
+ if not uidOk then return false end
+ if entry.expire~=nil then
+  local exp=Env.ParseExpire(entry.expire,tz or 8)
+  if not exp or (nowTs and nowTs>exp) then return false end
+ end
+ return #extractItems(entry.items,true)>0
+end
+
 -- 校验远程命中的条目：状态开关（enabled=false / disabled=true）、限定账号（身份核验）、严格过期时间、本存档防重领、奖品非空（允许正负整数）。
 function RedeemKit:applyRemote_(entry,matchedKey,deferCommit,callback)
  if type(entry)~="table" then return self:fail_(callback,"invalid") end
@@ -388,22 +427,26 @@ function RedeemKit:applyRemote_(entry,matchedKey,deferCommit,callback)
   if uid=="" then return self:fail_(callback,"no_user") end
   if not uids[uid] then return self:fail_(callback,"wrong_user") end
  end
- if entry.expire~=nil and entry.expire~="" then
+ if entry.expire~=nil then
   local exp=Env.ParseExpire(entry.expire,self.tz)
   if not exp then return self:fail_(callback,"invalid") end
   if self:serverNow_()>exp then return self:fail_(callback,100008) end
  end
  local actId=tostring(entry.id or matchedKey)
  local rid=actId:lower()
- local used=self:readUsed_()
- if used[rid] then return self:fail_(callback,100025) end
+ local used,usedOk=self:readUsed_()
+ if not usedOk then return self:fail_(callback,"other","redeemed unavailable") end
+ local okRead,already=pcall(function() return used[rid] end)
+ if not okRead then return self:fail_(callback,"other","redeemed unreadable") end
+ if already then return self:fail_(callback,100025) end
  local items=extractItems(entry.items,true)
  if #items==0 then return self:fail_(callback,"invalid") end
- local commit,rollback=makeMarkPair(self,rid,false)
+ local commit,rollback=makeMarkPair(used,rid)
  if deferCommit then
   return call(callback,true,{activityId=actId,items=items,_commit=commit,_rollback=rollback})
  end
- commit()
+ local okMark,reason=commit()
+ if not okMark then return self:fail_(callback,reason=="duplicate" and 100025 or "other",reason) end
  if not call(callback,true,{activityId=actId,items=items}) then rollback() end
 end
 
@@ -565,10 +608,11 @@ function RedeemKit:Execute(code,opts)
     elseif type(gtext)~="string" or gtext=="" then
      safeCall(opts.notice,emptyText)
     else
-     local committed=not commit or commit()
+     local committed,commitReason=true,nil
+     if commit then committed,commitReason=commit() end
      if not committed then
       if type(undo)=="function" then safeCall(undo) end
-      safeCall(opts.notice,self:message_(100025))
+      safeCall(opts.notice,commitReason=="duplicate" and self:message_(100025) or saveErrText)
      else
       local savedOk=true
       if type(opts.save)=="function" then

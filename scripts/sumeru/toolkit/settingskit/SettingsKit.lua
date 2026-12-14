@@ -153,8 +153,8 @@ function SettingsKit:attach_()
   bindBtn(o.reset.button,o.reset.onReset,sfx,wrap)
  end
  self.unsub_=Meta.OnChange(function() if self.alive then self:Refresh() end end)
- -- 每次打开设置页都向远端强制刷新一次最新配置并重验正式服调试权限，确保撤权/总闸关闭及时生效。
- if Meta.RemoteReady() then Meta.RefreshRemoteConfig(nil,{force=true,invalidateAuth=true}) end
+ -- 每次打开设置页都强制重验正式服调试权限（即使 RemoteReady 退化为 false 也不保留旧授权缓存）。
+ if Meta.remoteFile~="" then Meta.RefreshRemoteConfig(nil,{force=true,invalidateAuth=true}) end
  self:Refresh()
 end
 

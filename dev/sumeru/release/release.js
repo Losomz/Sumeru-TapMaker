@@ -565,10 +565,14 @@ function stepVersion(rec) {
     for (const e of cfg.appVersion) {
         const f = path.join(ROOT, e.file);
         const s = fs.readFileSync(f, "utf8");
-        const m = s.match(new RegExp(e.match, "m"));
-        if (!m) stop(`${e.file} 里没找到版本号（${e.match}）`);
+        const hits = [...s.matchAll(new RegExp(e.match, "gm"))];
+        if (hits.length === 0) stop(`${e.file} 里没找到版本号（${e.match}）`);
+        if (hits.length > 1) stop(`${e.file} 里命中了 ${hits.length} 处版本号（${e.match}），请收紧正则保持唯一`);
+        const m = hits[0];
         if (m[1] === rec.version) { ok("appVersion", `${e.file} 已经是 ${rec.version}`); continue; }
-        fs.writeFileSync(f, s.replace(m[0], m[0].replace(m[1], rec.version)));
+        const replaced = m[0].replace(m[1], rec.version);
+        const nextContent = s.slice(0, m.index) + replaced + s.slice(m.index + m[0].length);
+        fs.writeFileSync(f, nextContent);
         changed.push(e.file);
         ok("appVersion", `${e.file}：${m[1]} → ${rec.version}`);
     }
