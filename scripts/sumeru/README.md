@@ -49,6 +49,7 @@
 
 ## 工具包文档
 
+- [**新项目接入指南：统一元数据、远程 CDK 与内置调试面板**](CDK_AND_DEBUG.md)
 - [UIKit：面板宿主、弹窗栈、安全区 SafeArea、内置通用提示 Toast、内置零皮肤调试面板 DebugPanel、UI 绘制经验与九宫格接缝](toolkit/uikit/README.md)
 - [AnimationKit](toolkit/animation/README.md)
 - [FSM](toolkit/fsm/README.md)
