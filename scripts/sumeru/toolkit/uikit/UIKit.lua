@@ -10,6 +10,8 @@ local Registry=require("sumeru.toolkit.uikit.PanelRegistry")
 local Components=require("sumeru.toolkit.uikit.ComponentRegistry")
 local PanelInstance=require("sumeru.toolkit.uikit.PanelInstance")
 local Toast=require("sumeru.toolkit.uikit.toast.Toast")
+local DebugPanel=require("sumeru.toolkit.uikit.debug.DebugPanel")
+local Meta=require("sumeru.toolkit.metakit")
 local SliceSeams=require("sumeru.toolkit.uikit.SliceSeams")
 local ImageBudget=require("sumeru.toolkit.uikit.ImageBudget")
 ---@class SumeruUIKitConfig
@@ -19,6 +21,7 @@ local ImageBudget=require("sumeru.toolkit.uikit.ImageBudget")
 ---@field componentRoot string?
 ---@field shellComponents table<string,string[]>
 ---@field toast SumeruToastConfig|false|nil 内置提示的皮肤与样式覆盖；false 关闭内置提示
+---@field debug boolean|nil 内置零皮肤调试面板（默认开，false 关闭），见 uikit/debug/DebugPanel
 ---@field sliceSeams boolean|nil 九宫格接缝修正（默认开，false 不装）：切片绘制时局部关几何抗锯齿，见 SliceSeams
 ---@field imageBudget number|false|nil 图片显存预算 MB（默认 160，false 不装）：看过但已不在画面上的图超预算就释放，见 ImageBudget
 
@@ -70,8 +73,19 @@ function Kit:Attach(app,metrics)
   self:RegisterPanel(Toast.KEY,{shell="overlay",owner="global",layer=self.Layers.Toast,template=Toast.TEMPLATE,controller=Toast.CONTROLLER,
    visible=function(_,kit) return kit:HasNotice() end})
  end
+ if self.config_.debug~=false and not self.panels_[DebugPanel.KEY] then
+  self:RegisterPanel(DebugPanel.KEY,{shell="overlay",owner="global",layer=self.Layers.Popup+5,modal=true,
+   template=DebugPanel.TEMPLATE,controller=DebugPanel.CONTROLLER})
+ end
  self:MarkStructureDirty()
 end
+-- 打开/关闭框架内置零皮肤调试面板（严格校验 Meta.IsAdmin，普通玩家调用返回 false）。
+function Kit:OpenDebug()
+ if self.config_.debug==false or not Meta.IsAdmin() then return false end
+ self:Open(DebugPanel.KEY)
+ return true
+end
+function Kit:CloseDebug() self:Close(DebugPanel.KEY) end
 -- 显示一次性通用提示，并让 Toast 层自行管理生命周期；不传时长时按字数给。
 -- 可以几条同时在：新的排在最下面，各自计时消失，满了先挤掉最早的；一样的字不另起一条，移到最下面重新计时。
 -- color 可选：这一条的字色（如好消息绿、坏消息红），不传用皮肤字色。传空文字清掉全部。

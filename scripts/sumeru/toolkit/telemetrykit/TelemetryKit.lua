@@ -75,11 +75,16 @@ function Kit.Init(cfg)
  configure(cfg)
  local ok,mod=pcall(require,"sdk.GameAlgo")
  if not ok or type(mod)~="table" then warn("SDK 没加载上："..tostring(mod));return false end
- local inited,err=pcall(mod.Init,{baseUrl=cfg.baseUrl,gameKey=cfg.gameKey,appVersion=cfg.appVersion,
+ local ver=cfg.appVersion
+ if not ver or ver=="" then
+  local mok,meta=pcall(require,"sumeru.toolkit.metakit")
+  if mok and type(meta)=="table" and type(meta.version)=="string" and meta.version~="" then ver=meta.version end
+ end
+ local inited,err=pcall(mod.Init,{baseUrl=cfg.baseUrl,gameKey=cfg.gameKey,appVersion=ver,
   device={runtime="taptap_mini_game"},isDebug=debugMode,logger=logger})
  if not inited then warn("初始化失败："..tostring(err));return false end
  ga=mod
- print(string.format("[TelemetryKit] 就绪 debug=%s app %s",tostring(debugMode),tostring(cfg.appVersion)))
+ print(string.format("[TelemetryKit] 就绪 debug=%s app %s",tostring(debugMode),tostring(ver)))
  return true
 end
 

@@ -49,7 +49,7 @@
 
 ## 工具包文档
 
-- [UIKit：面板宿主、弹窗栈、安全区 SafeArea、内置通用提示 Toast、UI 绘制经验与九宫格接缝](toolkit/uikit/README.md)
+- [UIKit：面板宿主、弹窗栈、安全区 SafeArea、内置通用提示 Toast、内置零皮肤调试面板 DebugPanel、UI 绘制经验与九宫格接缝](toolkit/uikit/README.md)
 - [AnimationKit](toolkit/animation/README.md)
 - [FSM](toolkit/fsm/README.md)
 - [FloatingTextKit](toolkit/floatingtext/README.md)
@@ -59,7 +59,9 @@
 - [AdKit：激励视频唯一入口（建的时候选一个策略）、免广与次数规则 AdFree、广告奖励统一入口 AdReward、电脑版提示移步手机端、广告位配置](toolkit/adkit/README.md)
 - [TelemetryKit：数据后台固定上报，事件、字段、看板框架定死，游戏只填 mode / 关名 / 里程碑节点，广告曝光在 AdKit 走 gamealgo 时由 SDK 报](toolkit/telemetrykit/README.md)
 - [EnvKit：运行环境（全局 Model "Env"），启动参数 -sumeru_dev 认测试环境，测试面板、广告跳过等测试功能按它开关](toolkit/envkit/README.md)
-- [RedeemKit：兑换码，游戏内置码（存档记领取）+ TapTap 礼包无服务器兑换（Maker 真机需白名单）](toolkit/redeemkit/README.md)
+- [MetaKit：核心全局元数据（全局 Model "Meta"），统一管理游戏名、唯一包版本号、存档版本号、管理员白名单与远程配置](toolkit/metakit/README.md)
+- [SettingsKit：通用设置页无皮肤绑定器，统一接管标题 5 连点弹内置调试面板、版本号暗号（v/V）、音频开关、兑换码、云存档与清档](toolkit/settingskit/README.md)
+- [RedeemKit：兑换码，游戏内置码 + GameAlgo 远程配置码（长期/短期/哈希私发/绑号/增减道具）+ TapTap 礼包](toolkit/redeemkit/README.md)
 - [RankKit：排行榜，clientCloud 整数云变量 + TapTap 昵称，只记历史最高，截图可模拟](toolkit/rankkit/README.md)
 - [PoolKit：对象池与帧槽位池（按 System 注册）](toolkit/poolkit/README.md)
 - [TickKit：更新调度、时间线倍速与暂停（按 System 注册）](toolkit/tickkit/README.md)

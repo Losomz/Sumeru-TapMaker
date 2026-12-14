@@ -168,6 +168,10 @@ function loadConfig() {
         game: tp.title || path.basename(ROOT), devId: tp.developer_id, appId: tp.app_id, platforms: tp.app_platforms,
         slug: path.basename(ROOT),
     };
+    // 统一元数据约定：dev/release.json 未显式配置 appVersion 时，自动认 scripts/game/config/AppMeta.lua 的 version。
+    if ((!cfg.appVersion || cfg.appVersion.length === 0) && fs.existsSync(path.join(ROOT, "scripts", "game", "config", "AppMeta.lua"))) {
+        cfg.appVersion = [{ file: "scripts/game/config/AppMeta.lua", match: 'version\\s*=\\s*"([0-9.]+)"' }];
+    }
     if (!cfg.devId || !cfg.appId) stop("project.json 里没有 TapTap 的 developer_id / app_id：先在 Maker 发布页绑定 TapTap 游戏");
     fs.mkdirSync(TMP, { recursive: true });
 }
