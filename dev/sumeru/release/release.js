@@ -170,7 +170,7 @@ function loadConfig() {
     };
     // 统一元数据约定：dev/release.json 未显式配置 appVersion 时，自动认 scripts/game/config/AppMeta.lua 的 version。
     if ((!cfg.appVersion || cfg.appVersion.length === 0) && fs.existsSync(path.join(ROOT, "scripts", "game", "config", "AppMeta.lua"))) {
-        cfg.appVersion = [{ file: "scripts/game/config/AppMeta.lua", match: 'version\\s*=\\s*"([0-9.]+)"' }];
+        cfg.appVersion = [{ file: "scripts/game/config/AppMeta.lua", match: '^\\s*version\\s*=\\s*"([0-9.]+)"' }];
     }
     if (!cfg.devId || !cfg.appId) stop("project.json 里没有 TapTap 的 developer_id / app_id：先在 Maker 发布页绑定 TapTap 游戏");
     fs.mkdirSync(TMP, { recursive: true });
@@ -228,7 +228,7 @@ function appVersions() {
     return cfg.appVersion.map((e) => {
         const f = path.join(ROOT, e.file);
         if (!fs.existsSync(f)) return { file: e.file, value: null, why: "文件不存在" };
-        const m = fs.readFileSync(f, "utf8").match(new RegExp(e.match));
+        const m = fs.readFileSync(f, "utf8").match(new RegExp(e.match, "m"));
         return { file: e.file, value: m ? m[1] : null, why: m ? "" : "没找到版本号" };
     });
 }
@@ -565,7 +565,7 @@ function stepVersion(rec) {
     for (const e of cfg.appVersion) {
         const f = path.join(ROOT, e.file);
         const s = fs.readFileSync(f, "utf8");
-        const m = s.match(new RegExp(e.match));
+        const m = s.match(new RegExp(e.match, "m"));
         if (!m) stop(`${e.file} 里没找到版本号（${e.match}）`);
         if (m[1] === rec.version) { ok("appVersion", `${e.file} 已经是 ${rec.version}`); continue; }
         fs.writeFileSync(f, s.replace(m[0], m[0].replace(m[1], rec.version)));

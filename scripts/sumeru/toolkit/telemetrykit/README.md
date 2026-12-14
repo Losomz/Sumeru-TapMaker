@@ -2,7 +2,7 @@
 
 `require("sumeru.toolkit.telemetrykit")`。接 GameAlgo 数据后台：事件名、字段、看板都由框架定死，各游戏的后台长得一样，游戏只能填几个值。
 
-SDK 用项目里官方原样的 `scripts/sdk/GameAlgo.lua`（2.1.5-lua 起，里程碑在拿到后台上下文前后都由 SDK 去重）。SDK 没加载上、出错、网络不通时，这里只是空操作，不影响游戏。
+SDK 用项目里官方原样的 `scripts/sdk/GameAlgo.lua`（`2.0.2-lua` 起支持远程配置预拉与上报，`2.1.5-lua` 起增强里程碑跨上下文去重）。SDK 没加载上、出错、网络不通时，这里只是空操作，不影响游戏。
 
 ## 什么固定、什么能填
 
@@ -62,7 +62,7 @@ SDK 自己的日志：测试环境全打；正式包只打带 fail / error / rej
 | `AttemptId(prefix)` | 生成一次尝试的 ID |
 | `UseSdk(fake,cfg)` | 测试用：换成假 SDK（记下每条上报），`cfg` 同 `Init`；传 nil 换回没初始化 |
 | `AdsReady()` / `ShowRewardVideoAd(key,cb)` / `AdId(key)` | AdKit 用，游戏不用直接调。`AdsReady` 是 AdKit 选策略时问的；`ShowRewardVideoAd` 返回值原样交回，没就绪、key 没登记返回 false 和原因 |
-| `GetConfigFile(name)` / `FetchConfigFile(name,cb)` | 远程配置文件（`gamealgo config publish`）：前者读启动预拉或上次拉取的缓存文本，后者现拉最新一份，`cb(ok, content, err)` 只回调一次（给 RedeemKit 动态兑换码、远程管理员名单等低频入口用） |
+| `GetConfigFile(name)` / `FetchConfigFile(name,cb,opts)` / `Update(dt)` | 远程配置文件（`gamealgo config publish`）：`GetConfigFile` 读预拉/上次拉取快照；`FetchConfigFile` 现拉最新一份并带独立超时兜底（默认 12 秒，由 `UIKit:Update → Meta.Update → TelemetryKit.Update` 自动推进），`cb(ok, content, err)` 保证只回调一次 |
 | `Redeem(activityId,items)` | 兑换码领取统计（`_redeem`）：由 `RedeemKit:Execute` 自动上报，后台统计各活动/补偿码领取次数 |
 
 ## 看板和事件词典

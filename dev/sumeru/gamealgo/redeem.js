@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // GameAlgo 远程兑换码与调试权限（身份 + 状态双重核验）管理工具，不进游戏包。
-// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（.gamealgo/.gitignore 已全忽略）；
+// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（自动生成 .gamealgo/.gitignore 全忽略）；
 // 发布时自动剥离 note 并把私发码转为 SHA-256 哈希，生成 .gamealgo/redeem.json 推上 GameAlgo 服务器。
 "use strict";
 
@@ -11,11 +11,30 @@ const { spawnSync } = require("child_process");
 
 const ROOT = process.cwd();
 const GA_DIR = path.join(ROOT, ".gamealgo");
+const GITIGNORE_PATH = path.join(GA_DIR, ".gitignore");
 const LEDGER_PATH = path.join(GA_DIR, "redeem-ledger.json");
 const OUT_PATH = path.join(GA_DIR, "redeem.json");
 const REMOTE_NAME = "redeem.json";
 const MAX_BYTES = 512000;
+const MAX_CODE_LEN = 40;
 const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+
+const BOOL_FLAGS = new Set(["private", "publish", "on", "off", "force"]);
+const ALLOWED_FLAGS = {
+ init: new Set(["force", "file"]),
+ list: new Set([]),
+ global: new Set(["publish"]),
+ add: new Set(["code", "private", "count", "items", "expire", "uid", "id", "note", "publish"]),
+ edit: new Set(["items", "expire", "uid", "note", "publish"]),
+ disable: new Set(["publish"]),
+ enable: new Set(["publish"]),
+ del: new Set(["publish"]),
+ delete: new Set(["publish"]),
+ rm: new Set(["publish"]),
+ admin: new Set(["on", "off", "expire", "flags", "note", "publish"]),
+ publish: new Set([]),
+ pull: new Set([]),
+};
 
 function die(msg) {
  console.error("[redeem] " + msg);
@@ -41,31 +60,96 @@ function normalizeCode(c) {
  return String(c || "").replace(/\s+/g, "").toLowerCase();
 }
 
-function normalizeUid(u) {
- return String(u || "").trim();
+function normalizeUidStrict(u) {
+ if (u === null || u === undefined) return "";
+ if (typeof u === "number") {
+  if (!Number.isFinite(u) || !Number.isInteger(u)) return null;
+  return String(u);
+ }
+ if (typeof u !== "string") return null;
+ const s = u.trim();
+ if (!s) return "";
+ if (/^-?\d+$/.test(s)) return s;
+ if (/^-?[\d.eE+-]+$/.test(s)) {
+  const n = Number(s);
+  if (!Number.isFinite(n) || !Number.isInteger(n)) return null;
+  return String(n);
+ }
+ return s;
+}
+
+function daysInMonth(y, m) {
+ if (m === 2) return ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : 28;
+ if (m === 4 || m === 6 || m === 9 || m === 11) return 30;
+ return 31;
+}
+
+function parseBoolFlag(val, name) {
+ if (val === undefined) return false;
+ if (val === true) return true;
+ if (val === false) return false;
+ const s = String(val).trim().toLowerCase();
+ if (s === "true" || s === "1" || s === "yes" || s === "on") return true;
+ if (s === "false" || s === "0" || s === "no" || s === "off") return false;
+ die("布尔参数 --" + name + " 的值无效：" + val + "（仅接受 true/false/1/0/on/off）");
 }
 
 function parseUids(v) {
- if (v == null || v === "" || v === "none" || v === "-") return null;
- const list = String(v).split(/[,，\s]+/).map(normalizeUid).filter(Boolean);
+ if (v === undefined) return null;
+ if (v === "none" || v === "-") return null;
+ if (v === true || v === null || String(v).trim() === "") {
+  die("--uid 不能为空（取消限号请传 --uid none）");
+ }
+ const rawList = String(v).split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+ if (rawList.length === 0) die("--uid 不能为空（取消限号请传 --uid none）");
+ const list = [];
+ for (const raw of rawList) {
+  const id = normalizeUidStrict(raw);
+  if (!id) die("UID 格式无效（必须为整数或合法账号标识，禁止小数）：" + raw);
+  list.push(id);
+ }
  const uniq = [...new Set(list)];
- if (uniq.length === 0) return null;
  return uniq.length === 1 ? uniq[0] : uniq;
 }
 
+function validateExpireString(s) {
+ const m = String(s || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2}):(\d{2}))?$/);
+ if (!m) return false;
+ const y = parseInt(m[1], 10);
+ const mo = parseInt(m[2], 10);
+ const d = parseInt(m[3], 10);
+ if (y < 1970 || y > 2999 || mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo)) return false;
+ if (m[4] !== undefined) {
+  const H = parseInt(m[4], 10);
+  const M = parseInt(m[5], 10);
+  const S = parseInt(m[6], 10);
+  if (H > 23 || M > 59 || S > 59) return false;
+ }
+ return true;
+}
+
 function parseExpire(v) {
- if (v == null || v === "" || v === "none" || v === "-" || v === "forever") return null;
+ if (v === undefined) return null;
+ if (v === "none" || v === "-" || v === "forever") return null;
+ if (v === true || v === null || String(v).trim() === "") {
+  die("--expire 不能为空（长期请传 --expire none 或省略）");
+ }
  const s = String(v).trim();
- if (!/^\d{4}-\d{2}-\d{2}([T\s]\d{2}:\d{2}:\d{2})?$/.test(s)) {
-  die("过期时间格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS（长期传 none 或省略）：" + s);
+ if (!validateExpireString(s)) {
+  die("过期时间不是合法公历日期，应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS（长期传 none）：" + s);
  }
  return s;
 }
 
 function parseFlagsSpec(v, base = { panel: true }) {
- if (v == null || v === "") return base;
+ if (v === undefined) return { ...(base || { panel: true }) };
+ if (v === true || v === null || String(v).trim() === "") {
+  die("--flags 不能为空（示例：--flags panel=true,skipAds=false）");
+ }
  const out = { ...(base || {}) };
- for (const part of String(v).split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)) {
+ const parts = String(v).split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+ if (parts.length === 0) die("--flags 不能为空");
+ for (const part of parts) {
   const m = part.match(/^([a-zA-Z0-9_]+)\s*[:=]\s*(true|false|1|0|on|off)$/i);
   if (!m) die("flags 格式不对：" + part + "（示例：panel=true,skipAds=false）");
   out[m[1]] = /^(true|1|on)$/i.test(m[2]);
@@ -75,7 +159,7 @@ function parseFlagsSpec(v, base = { panel: true }) {
 
 // 解析 "神火种:10,深渊星铁:5" 或 "神火种:-2"（支持可选品质 :q6）
 function parseItems(str) {
- if (!str) die("缺少 --items，例如 --items \"钻石:100,强化石:5\" 或 \"神火种:-2\"");
+ if (!str || str === true) die("缺少 --items，例如 --items \"钻石:100,强化石:5\" 或 \"神火种:-2\"");
  const parts = String(str).split(/[,，、;；]+/).map(s => s.trim()).filter(Boolean);
  const items = [];
  for (const p of parts) {
@@ -99,37 +183,72 @@ function formatItems(items) {
  }).join("、");
 }
 
-function loadLedger() {
+function ensureGaIgnore() {
+ fs.mkdirSync(GA_DIR, { recursive: true });
+ if (!fs.existsSync(GITIGNORE_PATH)) {
+  fs.writeFileSync(GITIGNORE_PATH, "*\n", "utf8");
+ }
+}
+
+function createEmptyLedger(fileName) {
+ return {
+  version: 1,
+  fileName: fileName || REMOTE_NAME,
+  salt: "sumeru-redeem-v1:",
+  redeem: { enabled: true },
+  debug: { enabled: true, users: {} },
+  entries: [],
+ };
+}
+
+function loadLedger(opts = {}) {
  if (!fs.existsSync(LEDGER_PATH)) {
-  return {
-   version: 1,
-   fileName: REMOTE_NAME,
-   salt: "sumeru-redeem-v1:",
-   redeem: { enabled: true },
-   debug: { enabled: true, users: {} },
-   entries: [],
-  };
+  if (opts.required) {
+   die("找不到本机台账 " + LEDGER_PATH + "。为防止空配置误覆盖线上配置，请先确认工作目录正确；新项目请先执行：node dev/sumeru/gamealgo/redeem.js init");
+  }
+  return null;
  }
  const data = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
- data.version = data.version || 1;
+ data.version = Number.isInteger(data.version) && data.version > 0 ? data.version : 1;
  data.fileName = data.fileName || REMOTE_NAME;
  data.salt = typeof data.salt === "string" ? data.salt : "sumeru-redeem-v1:";
- data.redeem = data.redeem && typeof data.redeem === "object" ? data.redeem : { enabled: true };
- if (typeof data.redeem.enabled !== "boolean") data.redeem.enabled = true;
+
+ if (!data.redeem || typeof data.redeem !== "object") {
+  data.redeem = { enabled: data.redeemEnabled !== false };
+ } else if (typeof data.redeem.enabled !== "boolean") {
+  data.redeem.enabled = data.redeemEnabled !== false;
+ }
+ delete data.redeemEnabled;
+
  data.debug = data.debug && typeof data.debug === "object" ? data.debug : { enabled: true, users: {} };
  if (typeof data.debug.enabled !== "boolean") data.debug.enabled = true;
  if (!data.debug.users || typeof data.debug.users !== "object") data.debug.users = {};
- // 兼容旧版扁平 admins / disabledAdmins 自动迁移进 debug.users
+
+ // 先规整已有 users（保留显式布尔 false），再迁移旧版扁平 admins / disabledAdmins，防止旧 admins 覆盖 users[uid]=false。
+ const normUsers = {};
+ for (const [rawUid, rule] of Object.entries(data.debug.users)) {
+  const uid = normalizeUidStrict(rawUid);
+  if (!uid) continue;
+  if (typeof rule === "boolean") {
+   normUsers[uid] = { enabled: rule, flags: { panel: true }, note: "" };
+  } else if (rule && typeof rule === "object") {
+   normUsers[uid] = { ...rule, enabled: rule.enabled === true };
+  }
+ }
+ data.debug.users = normUsers;
+
  if (Array.isArray(data.admins)) {
   for (const raw of data.admins) {
-   const uid = normalizeUid(raw);
-   if (uid && !data.debug.users[uid]) data.debug.users[uid] = { enabled: true, flags: { panel: true }, note: "" };
+   const uid = normalizeUidStrict(raw);
+   if (uid && !Object.prototype.hasOwnProperty.call(data.debug.users, uid)) {
+    data.debug.users[uid] = { enabled: true, flags: { panel: true }, note: "" };
+   }
   }
   delete data.admins;
  }
  if (Array.isArray(data.disabledAdmins)) {
   for (const raw of data.disabledAdmins) {
-   const uid = normalizeUid(raw);
+   const uid = normalizeUidStrict(raw);
    if (uid) data.debug.users[uid] = { ...(data.debug.users[uid] || { flags: { panel: true }, note: "" }), enabled: false };
   }
   delete data.disabledAdmins;
@@ -138,20 +257,40 @@ function loadLedger() {
  return data;
 }
 
-function saveLedger(ledger) {
- fs.mkdirSync(GA_DIR, { recursive: true });
+function saveLedger(ledger, opts = {}) {
+ ensureGaIgnore();
+ if (opts.bumpVersion !== false) {
+  ledger.version = (Number.isInteger(ledger.version) && ledger.version > 0 ? ledger.version : 0) + 1;
+ }
  fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + "\n", "utf8");
 }
 
-// 构造发布到 GameAlgo 的线上 JSON：剥离所有 note，私发码仅写 SHA-256 哈希。
+function genPrivateId(ledger) {
+ const day = nowIso8().slice(0, 10).replace(/-/g, "");
+ const used = new Set();
+ for (const e of ledger.entries || []) {
+  if (e.id) used.add(normalizeCode(e.id));
+  if (e.code) used.add(normalizeCode(e.code));
+ }
+ for (let i = 0; i < 64; i++) {
+  const cand = "priv_" + day + "_" + crypto.randomBytes(4).toString("hex");
+  if (!used.has(normalizeCode(cand))) return cand;
+ }
+ die("无法生成唯一私发活动 ID");
+}
+
+// 构造发布到 GameAlgo 的线上 JSON：剥离所有 note，私发码仅写 SHA-256 哈希，禁止任何明文码段进入私发 ID。
 function buildRemote(ledger) {
  const users = {};
  for (const [rawUid, rule] of Object.entries(ledger.debug.users || {})) {
-  const uid = normalizeUid(rawUid);
+  const uid = normalizeUidStrict(rawUid);
   if (!uid || !rule) continue;
-  const pub = { enabled: rule.enabled !== false };
+  const pub = { enabled: rule.enabled === true };
   if (rule.flags && Object.keys(rule.flags).length > 0) pub.flags = rule.flags;
-  if (rule.expire) pub.expire = rule.expire;
+  if (rule.expire) {
+   if (!validateExpireString(rule.expire)) die("调试账号 " + uid + " 的 expire 非法：" + rule.expire);
+   pub.expire = rule.expire;
+  }
   users[uid] = pub;
  }
  const out = {
@@ -162,10 +301,42 @@ function buildRemote(ledger) {
   codes: {},
   hashes: {},
  };
+ const seenIds = new Set();
+ const seenCodes = new Set();
  for (const e of ledger.entries || []) {
   const code = normalizeCode(e.code);
   if (!code) continue;
-  const payload = { id: e.id || code, items: e.items };
+  if (seenCodes.has(code)) die("台账存在重复兑换码：" + code);
+  seenCodes.add(code);
+
+  let id;
+  if (e.kind === "private") {
+   if (typeof e.id !== "string" || !e.id.trim()) {
+    die("私发码缺少独立活动 ID，拒绝导出以免泄露明文码");
+   }
+   id = e.id.trim();
+   if (normalizeCode(id) === code) {
+    die("私发码的活动 ID 不能与明文码相同，拒绝导出：" + id);
+   }
+  } else {
+   id = typeof e.id === "string" && e.id.trim() ? e.id.trim() : code;
+  }
+  const nid = normalizeCode(id);
+  if (seenIds.has(nid)) die("台账存在重复活动 ID（不区分大小写）：" + id);
+  seenIds.add(nid);
+
+  if (e.expire !== null && e.expire !== undefined && e.expire !== "") {
+   if (!validateExpireString(e.expire)) die("条目 " + id + " 的 expire 非法：" + e.expire);
+  }
+  if (e.uid !== null && e.uid !== undefined) {
+   const arr = Array.isArray(e.uid) ? e.uid : [e.uid];
+   if (arr.length === 0) die("条目 " + id + " 的 uid 不能为空数组");
+   for (const u of arr) {
+    if (!normalizeUidStrict(u)) die("条目 " + id + " 包含非法 uid：" + u);
+   }
+  }
+
+  const payload = { id, items: e.items };
   if (e.expire) payload.expire = e.expire;
   if (e.uid) payload.uid = e.uid;
   if (e.disabled) payload.enabled = false;
@@ -194,13 +365,14 @@ function publishLedger(ledger) {
  const jsonText = JSON.stringify(remote, null, 2) + "\n";
  const bytes = Buffer.byteLength(jsonText, "utf8");
  if (bytes > MAX_BYTES) die("redeem.json 体积 " + bytes + " 字节超过上限 " + MAX_BYTES + " 字节");
- fs.mkdirSync(GA_DIR, { recursive: true });
+ ensureGaIgnore();
  fs.writeFileSync(OUT_PATH, jsonText, "utf8");
+ const digest = sha256(jsonText).slice(0, 12);
  const pubOut = runGameAlgo(["config", "publish", OUT_PATH, "--name", ledger.fileName || REMOTE_NAME, "--json"]);
  const listOut = runGameAlgo(["config", "list", "--json"]);
  const userList = Object.values(remote.debug.users);
- const userOn = userList.filter(u => u.enabled !== false).length;
- console.log(`[redeem] 已发布 ${ledger.fileName || REMOTE_NAME}（${bytes} 字节，兑换总闸:${remote.redeem.enabled ? "开" : "关"}，调试总闸:${remote.debug.enabled ? "开" : "关"}，公开码 ${Object.keys(remote.codes).length}，私发哈希码 ${Object.keys(remote.hashes).length}，调试账号 ${userOn}/${userList.length}）`);
+ const userOn = userList.filter(u => u.enabled === true).length;
+ console.log(`[redeem] 已发布 ${ledger.fileName || REMOTE_NAME}（v${remote.version}，${bytes} 字节，sha256:${digest}，兑换总闸:${remote.redeem.enabled ? "开" : "关"}，调试总闸:${remote.debug.enabled ? "开" : "关"}，公开码 ${Object.keys(remote.codes).length}，私发哈希码 ${Object.keys(remote.hashes).length}，调试账号 ${userOn}/${userList.length}）`);
  if (pubOut) console.log(pubOut);
  try {
   const parsed = JSON.parse(listOut);
@@ -209,19 +381,27 @@ function publishLedger(ledger) {
  } catch (_) { /* ignore non-json */ }
 }
 
-function parseFlags(argv) {
+function parseFlags(argv, cmd) {
+ const allowed = ALLOWED_FLAGS[cmd] || new Set();
  const pos = [];
  const flags = {};
  for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a.startsWith("--")) {
    const eq = a.indexOf("=");
+   const key = eq > 0 ? a.slice(2, eq) : a.slice(2);
+   if (!allowed.has(key)) {
+    const list = [...allowed].map(k => "--" + k).join(" ");
+    die(`命令 ${cmd} 不支持参数 --${key}${list ? "（可用：" + list + "）" : ""}`);
+   }
    if (eq > 0) {
-    flags[a.slice(2, eq)] = a.slice(eq + 1);
+    flags[key] = a.slice(eq + 1);
+   } else if (BOOL_FLAGS.has(key)) {
+    flags[key] = true;
    } else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
-    flags[a.slice(2)] = argv[++i];
+    flags[key] = argv[++i];
    } else {
-    flags[a.slice(2)] = true;
+    flags[key] = true;
    }
   } else {
    pos.push(a);
@@ -233,7 +413,13 @@ function parseFlags(argv) {
 function findEntry(ledger, target) {
  const q = normalizeCode(target);
  const raw = String(target || "").trim();
- return ledger.entries.find(e => e.id === raw || normalizeCode(e.id) === q || normalizeCode(e.code) === q);
+ if (!raw) return null;
+ const matches = ledger.entries.filter(e => e.id === raw || normalizeCode(e.id) === q || normalizeCode(e.code) === q);
+ if (matches.length === 0) return null;
+ if (matches.length === 1) return matches[0];
+ const exactId = matches.filter(e => e.id === raw);
+ if (exactId.length === 1) return exactId[0];
+ die("目标 \"" + target + "\" 命中多条记录，请使用精确活动 ID：" + matches.map(m => m.id).join(", "));
 }
 
 function showAdmins(ledger) {
@@ -246,7 +432,7 @@ function showAdmins(ledger) {
  }
  for (const uid of keys) {
   const u = ledger.debug.users[uid];
-  const st = u.enabled !== false ? "[开]" : "[关]";
+  const st = u.enabled === true ? "[开]" : "[关]";
   const fl = u.flags ? " flags:" + Object.entries(u.flags).map(([k, v]) => `${k}=${v}`).join(",") : "";
   const exp = u.expire ? " 截止:" + u.expire : "";
   const note = u.note ? " 备注:" + u.note : "";
@@ -258,6 +444,7 @@ function printHelp() {
  console.log(`用法：node dev/sumeru/gamealgo/redeem.js <命令> [选项]
 
 命令：
+  init      初始化新项目的本机台账 .gamealgo/redeem-ledger.json 与 .gamealgo/.gitignore（[--file redeem.json] [--force]）
   add       新增公开码（--code）或私发哈希码（--private [--count N]）
             选项：--items "神火种:10,深渊星铁:5"（支持负数如 "神火种:-2"）
                   --expire YYYY-MM-DD（不填为长期码）  --uid 123456[,789]（限定账号）
@@ -282,12 +469,46 @@ function main() {
  const args = process.argv.slice(2);
  const cmd = args[0];
  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") return printHelp();
+ if (!ALLOWED_FLAGS[cmd]) die("未知命令：" + cmd + "（跑 --help 查看用法）");
 
- const { pos, flags } = parseFlags(args.slice(1));
- const ledger = loadLedger();
+ const { pos, flags } = parseFlags(args.slice(1), cmd);
+ const doPublish = parseBoolFlag(flags.publish, "publish");
 
- if (cmd === "list") {
-  console.log("=== 远程兑换总闸 redeem.enabled: " + (ledger.redeem.enabled ? "[开]" : "[关]") + " ===");
+ if (cmd === "init") {
+  const force = parseBoolFlag(flags.force, "force");
+  if (fs.existsSync(LEDGER_PATH) && !force) {
+   die("台账已存在：" + LEDGER_PATH + "（如需重置请显式加 --force）");
+  }
+  const fileName = typeof flags.file === "string" && flags.file.trim() ? flags.file.trim() : REMOTE_NAME;
+  const ledger = createEmptyLedger(fileName);
+  saveLedger(ledger, { bumpVersion: false });
+  console.log("[redeem] 已初始化本机台账：" + LEDGER_PATH + "（同时确保 .gamealgo/.gitignore 忽略明文）");
+  return;
+ }
+
+ if (cmd === "pull") {
+  const ledger = loadLedger({ required: false });
+  const fileName = (ledger && ledger.fileName) || REMOTE_NAME;
+  ensureGaIgnore();
+  const tmpDir = path.join(GA_DIR, "pull-tmp");
+  fs.mkdirSync(tmpDir, { recursive: true });
+  runGameAlgo(["config", "pull", fileName, "--out", tmpDir, "--json"]);
+  const pulled = path.join(tmpDir, fileName);
+  if (fs.existsSync(pulled)) {
+   console.log(fs.readFileSync(pulled, "utf8"));
+  } else {
+   console.log("[redeem] 线上暂未找到 " + fileName);
+  }
+  return;
+ }
+
+ if (cmd === "list" || (cmd === "admin" && (pos[0] === "list" || !pos[0]))) {
+  const ledger = loadLedger({ required: false });
+  if (!ledger) {
+   die("找不到本机台账 " + LEDGER_PATH + "（新项目先执行 init，或先 pull 查看线上配置）");
+  }
+  if (cmd === "admin") return showAdmins(ledger);
+  console.log("=== 远程兑换总闸 redeem.enabled: " + (ledger.redeem.enabled ? "[开]" : "[关]") + "（v" + ledger.version + "） ===");
   const pubLong = [], pubShort = [], priv = [];
   for (const e of ledger.entries) {
    if (e.kind === "private") priv.push(e);
@@ -312,30 +533,61 @@ function main() {
   return;
  }
 
+ const ledger = loadLedger({ required: true });
+
  if (cmd === "global") {
   const mode = pos[0];
   if (mode !== "on" && mode !== "off") die("用法：global on|off [--publish]");
   ledger.redeem.enabled = mode === "on";
   saveLedger(ledger);
   console.log("[redeem] 远程兑换总闸已设为：" + (ledger.redeem.enabled ? "开" : "关"));
-  if (flags.publish) publishLedger(ledger);
+  if (doPublish) publishLedger(ledger);
   return;
  }
 
  if (cmd === "add") {
-  const isPrivate = flags.private === true || (!flags.code && flags.count);
+  const privateFlag = parseBoolFlag(flags.private, "private");
+  const isPrivate = privateFlag || (!flags.code && flags.count !== undefined);
   const items = parseItems(flags.items);
   const expire = parseExpire(flags.expire);
   const uid = parseUids(flags.uid);
-  const note = typeof flags.note === "string" ? flags.note : "";
-  const count = isPrivate ? Math.max(1, parseInt(flags.count || "1", 10) || 1) : 1;
+  const note = flags.note === undefined ? "" : (flags.note === true ? die("--note 缺少内容") : String(flags.note));
+  let count = 1;
+  if (flags.count !== undefined) {
+   const parsedCount = parseInt(String(flags.count), 10);
+   if (!Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > 500) {
+    die("--count 必须是 1 到 500 的整数");
+   }
+   if (!isPrivate && parsedCount > 1) die("批量生成 --count 仅支持私发码（请加 --private）");
+   count = parsedCount;
+  }
+  if (flags.id !== undefined && (flags.id === true || !String(flags.id).trim())) {
+   die("--id 不能为空");
+  }
   const created = [];
   for (let i = 0; i < count; i++) {
-   const code = isPrivate ? (flags.code && count === 1 ? normalizeCode(flags.code) : genCode(13)) : normalizeCode(flags.code);
-   if (!code) die("公开码必须传 --code，私发码传 --private");
-   if (ledger.entries.some(e => normalizeCode(e.code) === code)) die("兑换码已存在：" + code);
-   const baseId = typeof flags.id === "string" && flags.id ? flags.id : (isPrivate ? "priv_" + nowIso8().slice(0, 10).replace(/-/g, "") + "_" + code.slice(0, 5) : code);
-   const id = count > 1 ? baseId + "_" + (i + 1) : baseId;
+   const rawCode = isPrivate ? (flags.code && count === 1 ? flags.code : genCode(13)) : flags.code;
+   if (rawCode === true || !rawCode) die("公开码必须传 --code，私发码传 --private");
+   const code = normalizeCode(rawCode);
+   if (!code) die("兑换码不能为空");
+   if (code.length > MAX_CODE_LEN) die("兑换码长度不能超过 " + MAX_CODE_LEN + " 个字符：" + code);
+   if (ledger.entries.some(e => normalizeCode(e.code) === code || normalizeCode(e.id) === code)) {
+    die("兑换码与已有码或活动 ID 冲突：" + code);
+   }
+   let id;
+   if (typeof flags.id === "string" && flags.id.trim()) {
+    const baseId = flags.id.trim();
+    id = count > 1 ? baseId + "_" + (i + 1) : baseId;
+   } else {
+    id = isPrivate ? genPrivateId(ledger) : code;
+   }
+   const nid = normalizeCode(id);
+   if (isPrivate && nid === code) {
+    die("私发码的 --id 不能与兑换码明文相同，以免泄露码：" + id);
+   }
+   if (ledger.entries.some(e => normalizeCode(e.id) === nid || normalizeCode(e.code) === nid)) {
+    die("活动 ID 已存在或与已有兑换码冲突（不区分大小写）：" + id);
+   }
    const entry = { id, kind: isPrivate ? "private" : "public", code, items, expire, uid, disabled: false, note, createdAt: nowIso8() };
    ledger.entries.push(entry);
    created.push(entry);
@@ -345,7 +597,7 @@ function main() {
   for (const e of created) {
    console.log(`  ${e.code}  (id=${e.id}) → ${formatItems(e.items)}${e.expire ? "  截止:" + e.expire : "  长期"}${e.uid ? "  限号:" + (Array.isArray(e.uid) ? e.uid.join(",") : e.uid) : ""}`);
   }
-  if (flags.publish) publishLedger(ledger);
+  if (doPublish) publishLedger(ledger);
   else console.log("[redeem] 尚未推送线上，确认后执行：node dev/sumeru/gamealgo/redeem.js publish");
   return;
  }
@@ -355,13 +607,13 @@ function main() {
   if (!target) die("用法：edit <码或id> [--items ...] [--expire <日期|none>] [--uid <id|none>] [--note ...]");
   const e = findEntry(ledger, target);
   if (!e) die("找不到条目：" + target);
-  if (flags.items) e.items = parseItems(flags.items);
+  if (flags.items !== undefined) e.items = parseItems(flags.items);
   if (flags.expire !== undefined) e.expire = parseExpire(flags.expire);
   if (flags.uid !== undefined) e.uid = parseUids(flags.uid);
-  if (typeof flags.note === "string") e.note = flags.note;
+  if (flags.note !== undefined) e.note = flags.note === true ? die("--note 缺少内容") : String(flags.note);
   saveLedger(ledger);
   console.log(`[redeem] 已修改 ${e.code} (id=${e.id}) → ${formatItems(e.items)}${e.expire ? " 截止:" + e.expire : " 长期"}`);
-  if (flags.publish) publishLedger(ledger);
+  if (doPublish) publishLedger(ledger);
   return;
  }
 
@@ -373,7 +625,7 @@ function main() {
   e.disabled = cmd === "disable";
   saveLedger(ledger);
   console.log(`[redeem] 已${e.disabled ? "停用" : "启用"} ${e.code} (id=${e.id})`);
-  if (flags.publish) publishLedger(ledger);
+  if (doPublish) publishLedger(ledger);
   return;
  }
 
@@ -385,27 +637,30 @@ function main() {
   ledger.entries = ledger.entries.filter(x => x !== e);
   saveLedger(ledger);
   console.log(`[redeem] 已删除 ${e.code} (id=${e.id})`);
-  if (flags.publish) publishLedger(ledger);
+  if (doPublish) publishLedger(ledger);
   return;
  }
 
  if (cmd === "admin") {
   const sub = pos[0];
-  if (sub === "list" || !sub) return showAdmins(ledger);
   if (sub === "global") {
    const mode = pos[1];
    if (mode !== "on" && mode !== "off") die("用法：admin global on|off [--publish]");
    ledger.debug.enabled = mode === "on";
    saveLedger(ledger);
    console.log("[redeem] 调试全局总闸已设为：" + (ledger.debug.enabled ? "开" : "关"));
-   if (flags.publish) publishLedger(ledger);
+   if (doPublish) publishLedger(ledger);
    return;
   }
-  const uid = normalizeUid(pos[1]);
-  if (!uid) die("用法：admin add|on|off|del <TapTap用户ID> [--publish]");
+  const uid = normalizeUidStrict(pos[1]);
+  if (!uid) die("用法：admin add|on|off|del <合法TapTap用户ID> [--publish]");
+  const onFlag = parseBoolFlag(flags.on, "on");
+  const offFlag = parseBoolFlag(flags.off, "off");
+  if (onFlag && offFlag) die("--on 和 --off 不能同时传入");
   if (sub === "add") {
    const prev = ledger.debug.users[uid] || { enabled: true, flags: { panel: true }, note: "" };
-   const enabled = flags.off === true ? false : (flags.on === true ? true : prev.enabled !== false);
+   const enabled = offFlag ? false : (onFlag ? true : prev.enabled === true);
+   if (flags.note === true) die("--note 缺少内容");
    const next = {
     enabled,
     flags: parseFlagsSpec(flags.flags, prev.flags || { panel: true }),
@@ -430,7 +685,7 @@ function main() {
    die("未知 admin 子命令：" + sub);
   }
   saveLedger(ledger);
-  if (flags.publish) publishLedger(ledger);
+  if (doPublish) publishLedger(ledger);
   return;
  }
 
@@ -439,21 +694,6 @@ function main() {
   publishLedger(ledger);
   return;
  }
-
- if (cmd === "pull") {
-  const tmpDir = path.join(GA_DIR, "pull-tmp");
-  fs.mkdirSync(tmpDir, { recursive: true });
-  runGameAlgo(["config", "pull", ledger.fileName || REMOTE_NAME, "--out", tmpDir, "--json"]);
-  const pulled = path.join(tmpDir, ledger.fileName || REMOTE_NAME);
-  if (fs.existsSync(pulled)) {
-   console.log(fs.readFileSync(pulled, "utf8"));
-  } else {
-   console.log("[redeem] 线上暂未找到 " + (ledger.fileName || REMOTE_NAME));
-  }
-  return;
- }
-
- die("未知命令：" + cmd + "（跑 --help 查看用法）");
 }
 
 main();

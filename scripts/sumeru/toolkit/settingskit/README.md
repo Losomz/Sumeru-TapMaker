@@ -15,6 +15,7 @@
 local SettingsKit=require("sumeru.toolkit.settingskit")
 
 function Settings:Show()
+ local app=self.app
  self.kit=SettingsKit.Bind({
   ui=app.ui,
   sfx=function() app:Sfx("click") end,
@@ -25,7 +26,9 @@ function Settings:Show()
    onChange=function() app:SyncAudio();app:Save() end},
   redeem={input=self.code,button=self.redeem,submit=function(code,done) app:Redeem(code,done) end},
   cloud={label=self.cloud,button=self.sync,status=function() return app.sync:Status() end,onSync=function() app:CloudSync() end},
-  reset={button=self.reset,onReset=function() app:Confirm(...) end},
+  reset={button=self.reset,onReset=function()
+   app:Confirm("清除存档","确定重新开始吗？","清除",function() app:ResetSave() end)
+  end},
  })
 end
 function Settings:Refresh() if self.kit then self.kit:Refresh() end end

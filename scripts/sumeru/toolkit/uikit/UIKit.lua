@@ -79,13 +79,18 @@ function Kit:Attach(app,metrics)
  end
  self:MarkStructureDirty()
 end
--- 打开/关闭框架内置零皮肤调试面板（严格校验 Meta.IsAdmin，普通玩家调用返回 false）。
+-- 打开/关闭框架内置零皮肤调试面板（严格校验 Meta.IsAdmin；关闭时当帧立即隐藏并解绑点击，消除同帧执行窗口）。
 function Kit:OpenDebug()
  if self.config_.debug==false or not Meta.IsAdmin() then return false end
- self:Open(DebugPanel.KEY)
- return true
+ return self:Open(DebugPanel.KEY)
 end
-function Kit:CloseDebug() self:Close(DebugPanel.KEY) end
+function Kit:CloseDebug()
+ local closed=self:Close(DebugPanel.KEY)
+ for _,entry in ipairs(self.active_) do
+  if entry.key==DebugPanel.KEY then entry:Hide("debug-close");break end
+ end
+ return closed
+end
 -- 显示一次性通用提示，并让 Toast 层自行管理生命周期；不传时长时按字数给。
 -- 可以几条同时在：新的排在最下面，各自计时消失，满了先挤掉最早的；一样的字不另起一条，移到最下面重新计时。
 -- color 可选：这一条的字色（如好消息绿、坏消息红），不传用皮肤字色。传空文字清掉全部。
@@ -358,8 +363,10 @@ end
 function Kit:refresh_()
  for _,entry in ipairs(self.active_) do entry:Refresh() end
 end
--- 推进当前宿主和面板视觉；模拟系统由 App 独立推进。
+-- 推进当前宿主和面板视觉；同时推进 MetaKit / TelemetryKit 超时保护与调试权限有效期检查。
 function Kit:Update(dt)
+ Meta.Update(dt)
+ if self:Has(DebugPanel.KEY) and not Meta.IsAdmin() then self:CloseDebug() end
  local notices=self.noticeList_
  if #notices>0 then
   local step,expired=math.max(0,dt or 0),false

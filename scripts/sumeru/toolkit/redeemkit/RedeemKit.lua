@@ -6,13 +6,13 @@
 --    Maker 真机会拦这个地址（不在网络白名单里，只能找 Maker 团队加），开通前只在电脑上能用。
 -- 顺序：先认内置码 → 未命中走远程配置（配了 opts.remote）→ 仍未命中再走 TapTap（配了 clientId）。
 local Sha1=require("sumeru.toolkit.redeemkit.Sha1")
+local Env=require("sumeru.toolkit.envkit")
 
 local RedeemKit={};RedeemKit.__index=RedeemKit
 
 local HOSTS={cn="https://poster-api.xd.cn",global="https://poster-api.xd.com"}
 local PATH="/api/v1.0/cdk/game/submit-simple"
 local NONCE="abcdefghijklmnopqrstuvwxyz0123456789"
-local DAY=86400
 
 local sha256Checked,sha256Mod=false,nil
 local function defaultSha256()
@@ -43,23 +43,9 @@ RedeemKit.Messages={
  ["HTTP 451"]="兑换码不对",
 }
 
--- 用户 ID 统一成整数字符串（兼容浮点/整数/字符串）。
-local function idKey(v)
- if v==nil then return "" end
- if type(v)=="string" then
-  v=v:match("^%s*(.-)%s*$")
-  if v:match("^%-?%d+$") then return v end
-  local n=tonumber(v);if n and v:match("^%-?[%d%.eE%+]+$") then return idKey(n) end
-  return v
- end
- if type(v)=="number" then
-  local i=math.tointeger(v);if i then return tostring(i) end
-  if v~=v or v==math.huge or v==-math.huge then return tostring(v) end
-  return string.format("%.0f",v)
- end
- return tostring(v)
-end
+local idKey=Env.IdKey
 RedeemKit.IdKey=idKey
+RedeemKit.ParseExpire=Env.ParseExpire
 
 -- 当前 TapTap 账号的用户 ID（作为 character_id，TapTap 按它判断每人限领）；未登录、本地预览返回 nil。
 function RedeemKit.UserId()
@@ -96,32 +82,6 @@ function RedeemKit.ParseRemote(raw,json)
  return ok and type(t)=="table" and t or nil
 end
 
--- 公历转距 1970-01-01 的 UTC 天数（不依赖本机时区）。
-local function daysFromCivil(y,m,d)
- y=y-(m<=2 and 1 or 0)
- local era=math.floor(y/400)
- local yoe=y-era*400
- local doy=math.floor((153*(m+(m>2 and -3 or 9))+2)/5)+d-1
- local doe=yoe*365+math.floor(yoe/4)-math.floor(yoe/100)+doy
- return era*146097+doe-719468
-end
-
--- 过期时间解析：数字直接按秒级时间戳；"YYYY-MM-DD" 按 tz 时区当天 23:59:59 含当天；"YYYY-MM-DD HH:MM:SS" 精确到秒。
-local function parseExpire(v,tz)
- if type(v)=="number" then return v end
- if type(v)~="string" then return nil end
- local s=v:match("^%s*(.-)%s*$")
- local y,m,d,H,M,S=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T%s]+(%d%d):(%d%d):(%d%d)$")
- if y then
-  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+tonumber(H)*3600+tonumber(M)*60+tonumber(S)-(tz or 8)*3600
- end
- y,m,d=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
- if y then
-  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+DAY-(tz or 8)*3600-1
- end
- return nil
-end
-
 -- 默认服务器时间：有 Maker common.get_server_time() 且有效时优先用（防改手机时间绕过期），否则退回 now()。
 local function defaultServerTime(nowFn)
  local ok,t=pcall(function() return common and common.get_server_time and common.get_server_time() end)
@@ -152,7 +112,7 @@ end
 -- codes：游戏内置码 {[码]={{name,number},...}}，大小写不分；redeemed：返回存档里记已领内置/远程码的表的函数（不给只记在内存里）。
 -- remote：function(done) 现拉远程配置，完成调 done(ok, jsonOrTable, err)；remoteFallback：function() 拉失败时回退的缓存配置；
 -- hash：可选哈希函数（默认自动用 sdk.Sha256.hex，同时兼容内置 Sha1.hex）；serverTime：可选服务器时间戳函数；tz：过期日时区（默认 8 北京时间）。
--- 测试注入：http（同运行时 http 的接口）、userId（函数）、now（秒级时间函数）、random（同 math.random）。
+-- 测试注入：http（同运行时 http 的接口）、userId（函数）、now（秒级时间函数）、clock（单调秒表）、random（同 math.random）。
 function RedeemKit.new(opts)
  opts=opts or {}
  local self=setmetatable({},RedeemKit)
@@ -162,6 +122,7 @@ function RedeemKit.new(opts)
  self.http=opts.http
  self.userId=opts.userId or RedeemKit.UserId
  self.now=opts.now or os.time
+ self.clock=opts.clock or os.clock
  self.serverTime=opts.serverTime
  self.tz=opts.tz or 8
  self.random=opts.random or math.random
@@ -179,10 +140,36 @@ function RedeemKit.new(opts)
  self.redeemed=opts.redeemed
  self.localUsed={}
  self.busy=false
+ self.pending_=nil
  return self
 end
 
-function RedeemKit:IsBusy() return self.busy end
+function RedeemKit:clockNow_()
+ local ok,t=pcall(self.clock)
+ if ok and type(t)=="number" then return t end
+ return os.clock()
+end
+
+function RedeemKit:checkTimeout_(dt)
+ local p=self.pending_
+ if not p then return end
+ if dt and dt>0 then p.elapsed=p.elapsed+dt end
+ local now=self:clockNow_()
+ if p.elapsed>=p.timeoutSec or (now-p.startedAt)>=p.timeoutSec then
+  self.pending_=nil
+  p.onTimeout()
+ end
+end
+
+-- 推进异步兑换的独立超时兜底（防止底层 HTTP / remote 回调丢失导致 busy 永久卡死）。
+function RedeemKit:Update(dt)
+ self:checkTimeout_(math.max(0,tonumber(dt) or 0))
+end
+
+function RedeemKit:IsBusy()
+ self:checkTimeout_(0)
+ return self.busy
+end
 
 function RedeemKit:message_(key)
  local m=self.messages[key]
@@ -191,12 +178,30 @@ function RedeemKit:message_(key)
 end
 
 local function call(callback,ok,result)
+ if type(callback)~="function" then return true end
  local fine,err=pcall(callback,ok,result)
- if not fine then print("[RedeemKit] 回调出错："..tostring(err)) end
+ if not fine then print("[RedeemKit] 回调出错："..tostring(err));return false end
+ return true
 end
 
 function RedeemKit:fail_(callback,key,detail)
  call(callback,false,{code=key,message=self:message_(key),detail=detail})
+end
+
+function RedeemKit:readUsed_()
+ if type(self.redeemed)=="function" then
+  local ok,u=pcall(self.redeemed)
+  if ok and type(u)=="table" then return u end
+  if not ok then print("[RedeemKit] redeemed 回调出错："..tostring(u)) end
+ end
+ return self.localUsed
+end
+
+function RedeemKit:readUserId_()
+ if type(self.userId)~="function" then return "" end
+ local ok,v=pcall(self.userId)
+ if not ok then print("[RedeemKit] userId 回调出错："..tostring(v));return "" end
+ return idKey(v)
 end
 
 function RedeemKit:serverNow_()
@@ -220,6 +225,7 @@ end
 -- 处理 TapTap 的返回：error 为 0 才算成功。
 function RedeemKit:finish_(callback,status,body,err)
  self.busy=false
+ self.pending_=nil
  local data
  if body and body~="" and self.json then
   local ok,v=pcall(self.json.decode,body)
@@ -260,24 +266,50 @@ function RedeemKit:send_(body,done)
  if not ok then done(0,nil,tostring(err)) end
 end
 
+local function makeMarkPair(self,rid,useSimulated)
+ local committed=false
+ local prev=nil
+ local function commit()
+  if committed then return true end
+  local u=useSimulated and self.simulated or self:readUsed_()
+  if u[rid] then return false end
+  prev=u[rid];u[rid]=true;committed=true
+  return true
+ end
+ local function rollback()
+  if not committed then return end
+  local u=useSimulated and self.simulated or self:readUsed_()
+  u[rid]=prev;committed=false
+ end
+ return commit,rollback
+end
+
 -- 桌面模拟：不发请求，每个码第一次成功，再兑就是「已经领过了」。
-function RedeemKit:simulate_(code,callback)
+function RedeemKit:simulate_(code,deferCommit,callback)
  if self.simulated[code] then return self:fail_(callback,100025) end
- self.simulated[code]=true
  print("[RedeemKit] 模拟兑换（没配 Client ID，不连 TapTap）："..code)
  local items={}
  for i,it in ipairs(self.simulateItems) do items[i]={name=it.name,number=it.number} end
- call(callback,true,{activityId="simulate",items=items})
+ local commit,rollback=makeMarkPair(self,code,true)
+ if deferCommit then
+  return call(callback,true,{activityId="simulate",items=items,_commit=commit,_rollback=rollback})
+ end
+ commit()
+ if not call(callback,true,{activityId="simulate",items=items}) then rollback() end
 end
 
 -- 内置码：本地发奖，码记进 redeemed() 的表（游戏随后存档），同一个存档再兑就是「已经领过了」。activityId 是码本身。
-function RedeemKit:local_(key,callback)
- local used=self.redeemed and self.redeemed() or self.localUsed
+function RedeemKit:local_(key,deferCommit,callback)
+ local used=self:readUsed_()
  if used[key] then return self:fail_(callback,100025) end
  local items=extractItems(self.codes[key],true)
  if #items==0 then return self:fail_(callback,"invalid") end
- used[key]=true
- call(callback,true,{activityId=key,items=items})
+ local commit,rollback=makeMarkPair(self,key,false)
+ if deferCommit then
+  return call(callback,true,{activityId=key,items=items,_commit=commit,_rollback=rollback})
+ end
+ commit()
+ if not call(callback,true,{activityId=key,items=items}) then rollback() end
 end
 
 -- 在远程配置里查找码：先查明文公开码 codes（不分大小写），再查哈希私发码 hashes（支持 SHA-256 与 SHA-1）。
@@ -313,51 +345,76 @@ function RedeemKit:findRemote_(cfg,key)
  return nil,nil
 end
 
+-- 严格解析限定账号（fail-closed）：未配（nil）返回 nil,true；配置为空表、非法/非整数 UID、空串等一律返回 nil,false 拒绝生效。
 local function allowedUids(u)
- if u==nil then return nil end
+ if u==nil then return nil,true end
  local set,n={},0
  if type(u)=="table" then
-  for _,v in ipairs(u) do local id=idKey(v);if id~="" then set[id]=true;n=n+1 end end
-  for k,v in pairs(u) do if v==true then local id=idKey(k);if id~="" then set[id]=true;n=n+1 end end end
- else
-  local id=idKey(u);if id~="" then set[id]=true;n=n+1 end
+  if next(u)==nil then return nil,false end
+  for k,v in pairs(u) do
+   if type(k)=="number" then
+    local id=idKey(v)
+    if id=="" then return nil,false end
+    set[id]=true;n=n+1
+   elseif v==true then
+    local id=idKey(k)
+    if id=="" then return nil,false end
+    set[id]=true;n=n+1
+   elseif v~=false then
+    return nil,false
+   end
+  end
+  return n>0 and set or nil,n>0
+ elseif type(u)=="string" or type(u)=="number" then
+  local id=idKey(u)
+  if id=="" then return nil,false end
+  set[id]=true
+  return set,true
  end
- return n>0 and set or nil
+ return nil,false
 end
 
--- 校验远程命中的条目：状态开关（enabled=false / disabled=true）、限定账号（身份核验）、过期时间、本存档防重领、奖品非空（允许正负整数）。
-function RedeemKit:applyRemote_(entry,matchedKey,callback)
+-- 校验远程命中的条目：状态开关（enabled=false / disabled=true）、限定账号（身份核验）、严格过期时间、本存档防重领、奖品非空（允许正负整数）。
+function RedeemKit:applyRemote_(entry,matchedKey,deferCommit,callback)
  if type(entry)~="table" then return self:fail_(callback,"invalid") end
  if entry[1]~=nil then entry={items=entry} end
+ if entry.disabled~=nil and type(entry.disabled)~="boolean" then return self:fail_(callback,"invalid") end
+ if entry.enabled~=nil and type(entry.enabled)~="boolean" then return self:fail_(callback,"invalid") end
  if entry.disabled==true or entry.enabled==false then return self:fail_(callback,"disabled") end
- local uids=allowedUids(entry.uid)
+ local uids,uidOk=allowedUids(entry.uid)
+ if not uidOk then return self:fail_(callback,"invalid") end
  if uids then
-  local uid=idKey(self.userId())
+  local uid=self:readUserId_()
   if uid=="" then return self:fail_(callback,"no_user") end
   if not uids[uid] then return self:fail_(callback,"wrong_user") end
  end
  if entry.expire~=nil and entry.expire~="" then
-  local exp=parseExpire(entry.expire,self.tz)
-  if exp and self:serverNow_()>exp then return self:fail_(callback,100008) end
+  local exp=Env.ParseExpire(entry.expire,self.tz)
+  if not exp then return self:fail_(callback,"invalid") end
+  if self:serverNow_()>exp then return self:fail_(callback,100008) end
  end
  local actId=tostring(entry.id or matchedKey)
  local rid=actId:lower()
- local used=self.redeemed and self.redeemed() or self.localUsed
+ local used=self:readUsed_()
  if used[rid] then return self:fail_(callback,100025) end
  local items=extractItems(entry.items,true)
  if #items==0 then return self:fail_(callback,"invalid") end
- used[rid]=true
- call(callback,true,{activityId=actId,items=items})
+ local commit,rollback=makeMarkPair(self,rid,false)
+ if deferCommit then
+  return call(callback,true,{activityId=actId,items=items,_commit=commit,_rollback=rollback})
+ end
+ commit()
+ if not call(callback,true,{activityId=actId,items=items}) then rollback() end
 end
 
-function RedeemKit:taptap_(code,callback)
+function RedeemKit:taptap_(code,deferCommit,callback)
  if self.clientId=="" or not self.json then
-  if self.simulate then return self:simulate_(code,callback) end
+  if self.simulate then return self:simulate_(code,deferCommit,callback) end
   return self:fail_(callback,(next(self.codes) or self.remote) and "invalid" or "closed")
  end
  if self.busy then return self:fail_(callback,"busy") end
- local uid=self.userId()
- if not uid then return self:fail_(callback,"no_user") end
+ local uid=self:readUserId_()
+ if uid=="" then return self:fail_(callback,"no_user") end
  local ts=math.floor(self.now())
  local chars={}
  for i=1,5 do local k=self.random(1,#NONCE);chars[i]=NONCE:sub(k,k) end
@@ -366,20 +423,27 @@ function RedeemKit:taptap_(code,callback)
   nonce_str=nonce,timestamp=ts,sign=RedeemKit.Sign(ts,nonce,self.clientId)})
  self.busy=true
  local done=false
- self:send_(body,function(status,res,err)
+ local function onDone(status,res,err)
   if done then return end
   done=true
+  self.pending_=nil
   self:finish_(callback,status,res,err)
- end)
+ end
+ self.pending_={
+  elapsed=0,
+  startedAt=self:clockNow_(),
+  timeoutSec=math.max(1,(tonumber(self.timeoutMs) or 10000)/1000),
+  onTimeout=function() onDone(0,nil,"timeout") end,
+ }
+ self:send_(body,onDone)
 end
 
--- 兑换一个码。callback(true,{activityId,items={{name,number,q}}}) 或 callback(false,{code,message})，只回调一次。
--- 内置码当场发奖、不发请求；否则配了 remote 时先现拉远程配置核对（拉失败可走 remoteFallback 缓存）；仍未命中再交给 TapTap。
-function RedeemKit:Redeem(code,callback)
+function RedeemKit:redeemCore_(code,deferCommit,callback)
+ self:checkTimeout_(0)
  code=RedeemKit.Normalize(code)
  if code=="" then return self:fail_(callback,"empty") end
  local key=code:lower()
- if self.codes[key] then return self:local_(key,callback) end
+ if self.codes[key] then return self:local_(key,deferCommit,callback) end
  if type(self.remote)=="function" then
   if self.busy then return self:fail_(callback,"busy") end
   self.busy=true
@@ -388,28 +452,50 @@ function RedeemKit:Redeem(code,callback)
    if done then return end
    done=true
    self.busy=false
-   local cfg=ok and RedeemKit.ParseRemote(raw,self.json) or nil
-   if not cfg and type(self.remoteFallback)=="function" then
-    local fok,fraw=pcall(self.remoteFallback)
-    if fok then cfg=RedeemKit.ParseRemote(fraw,self.json) end
+   self.pending_=nil
+   local fine,perr=pcall(function()
+    local cfg=ok and RedeemKit.ParseRemote(raw,self.json) or nil
+    if not cfg and type(self.remoteFallback)=="function" then
+     local fok,fraw=pcall(self.remoteFallback)
+     if fok then cfg=RedeemKit.ParseRemote(fraw,self.json) end
+    end
+    if not cfg then
+     print("[RedeemKit] 远程兑换配置拉取失败："..tostring(err))
+     return self:fail_(callback,"network",err)
+    end
+    -- 远程兑换全局状态总闸：关闭或非布尔畸形值一律熔断，不匹配远程码
+    if cfg.redeem~=nil and type(cfg.redeem)~="table" then return self:fail_(callback,"closed") end
+    if type(cfg.redeem)=="table" and cfg.redeem.enabled~=nil and type(cfg.redeem.enabled)~="boolean" then return self:fail_(callback,"closed") end
+    if cfg.redeemEnabled~=nil and type(cfg.redeemEnabled)~="boolean" then return self:fail_(callback,"closed") end
+    if (type(cfg.redeem)=="table" and cfg.redeem.enabled==false) or cfg.redeemEnabled==false then
+     return self:fail_(callback,"closed")
+    end
+    local entry,matchedKey=self:findRemote_(cfg,key)
+    if entry then return self:applyRemote_(entry,matchedKey,deferCommit,callback) end
+    return self:taptap_(code,deferCommit,callback)
+   end)
+   if not fine then
+    print("[RedeemKit] 远程兑换处理出错："..tostring(perr))
+    self:fail_(callback,"other",tostring(perr))
    end
-   if not cfg then
-    print("[RedeemKit] 远程兑换配置拉取失败："..tostring(err))
-    return self:fail_(callback,"network",err)
-   end
-   -- 远程兑换全局状态总闸：关闭时直接熔断，不匹配远程码
-   if (type(cfg.redeem)=="table" and cfg.redeem.enabled==false) or cfg.redeemEnabled==false then
-    return self:fail_(callback,"closed")
-   end
-   local entry,matchedKey=self:findRemote_(cfg,key)
-   if entry then return self:applyRemote_(entry,matchedKey,callback) end
-   return self:taptap_(code,callback)
   end
+  self.pending_={
+   elapsed=0,
+   startedAt=self:clockNow_(),
+   timeoutSec=math.max(1,(tonumber(self.timeoutMs) or 10000)/1000),
+   onTimeout=function() onRemote(false,nil,"timeout") end,
+  }
   local callOk,callErr=pcall(self.remote,onRemote)
   if not callOk then onRemote(false,nil,tostring(callErr)) end
   return
  end
- return self:taptap_(code,callback)
+ return self:taptap_(code,deferCommit,callback)
+end
+
+-- 兑换一个码。callback(true,{activityId,items={{name,number,q}}}) 或 callback(false,{code,message})，只回调一次。
+-- 内置码当场发奖、不发请求；否则配了 remote 时先现拉远程配置核对（拉失败可走 remoteFallback 缓存）；仍未命中再交给 TapTap。
+function RedeemKit:Redeem(code,callback)
+ return self:redeemCore_(code,false,callback)
 end
 
 -- 通用奖品分发器：把 items（正数发放、负数扣减）路由给项目提供的 handlers，自动拼出给玩家看的中文摘要。
@@ -443,32 +529,75 @@ function RedeemKit.Grant(items,handlers)
  return #parts>0 and table.concat(parts,"、") or nil
 end
 
--- 完整兑换闭环：校验 → 发奖（opts.grant）→ 存档（opts.save）→ 音效（opts.sfx）→ 提示（opts.notice）→ 埋点（默认 TelemetryKit.Redeem，传 false 关闭）→ 回调（opts.onDone）。
+-- 完整兑换闭环：校验 → 上下文核对（opts.guard，防切档串发）→ 发奖（opts.grant，可选返回 undo）→ 标记已领 → 存档（opts.save 失败自动回滚）→ 音效 → 提示 → 埋点 → 回调（opts.onDone 无论是否抛错都保证只执行一次）。
 function RedeemKit:Execute(code,opts)
  opts=opts or {}
  local prefix=opts.successPrefix or "兑换成功："
  local emptyText=opts.emptyText or "这个礼包里没有能领的东西"
- self:Redeem(code,function(ok,res)
-  local text=nil
+ local staleText=opts.staleText or "存档已切换，请重新兑换"
+ local grantErrText=opts.grantErrorText or "发奖失败，请稍后重试"
+ local saveErrText=opts.saveErrorText or "存档保存失败，请稍后重试"
+ local function safeCall(fn,...)
+  if type(fn)~="function" then return true,nil end
+  local ok,a,b=pcall(fn,...)
+  if not ok then print("[RedeemKit] Execute 回调出错："..tostring(a)) end
+  return ok,a,b
+ end
+ self:redeemCore_(code,true,function(ok,res)
+  local commit=res and res._commit
+  local rollback=res and res._rollback
+  if type(res)=="table" then res._commit=nil;res._rollback=nil end
+  local finalOk,text=false,nil
   if ok then
-   text=type(opts.grant)=="function" and opts.grant(res.items,res) or nil
-   if text and text~="" then
-    if opts.save then opts.save() end
-    if opts.sfx then opts.sfx() end
-    if opts.notice then opts.notice(prefix..text,opts.duration or 2.6) end
-    if type(opts.track)=="function" then
-     opts.track(res.activityId,text)
-    elseif opts.track~=false then
-     local tok,tk=pcall(require,"sumeru.toolkit.telemetrykit")
-     if tok and type(tk)=="table" and type(tk.Redeem)=="function" then tk.Redeem(res.activityId,text) end
-    end
+   local pass=true
+   if type(opts.guard)=="function" then
+    local gok,gv=safeCall(opts.guard)
+    pass=gok and gv~=false
+   end
+   if not pass then
+    safeCall(opts.notice,staleText)
+   elseif type(opts.grant)~="function" then
+    safeCall(opts.notice,emptyText)
    else
-    if opts.notice then opts.notice(emptyText) end
+    local gok,gtext,undo=safeCall(opts.grant,res.items,res)
+    if not gok then
+     safeCall(opts.notice,grantErrText)
+    elseif type(gtext)~="string" or gtext=="" then
+     safeCall(opts.notice,emptyText)
+    else
+     local committed=not commit or commit()
+     if not committed then
+      if type(undo)=="function" then safeCall(undo) end
+      safeCall(opts.notice,self:message_(100025))
+     else
+      local savedOk=true
+      if type(opts.save)=="function" then
+       local sok,sres=safeCall(opts.save)
+       if not sok or sres==false then savedOk=false end
+      end
+      if not savedOk then
+       if type(undo)=="function" then safeCall(undo) end
+       if rollback then rollback() end
+       safeCall(opts.notice,saveErrText)
+      else
+       finalOk=true
+       text=gtext
+       safeCall(opts.sfx)
+       safeCall(opts.notice,prefix..text,opts.duration or 2.6)
+       if type(opts.track)=="function" then
+        safeCall(opts.track,res.activityId,text)
+       elseif opts.track~=false then
+        local tok,tk=pcall(require,"sumeru.toolkit.telemetrykit")
+        if tok and type(tk)=="table" and type(tk.Redeem)=="function" then safeCall(tk.Redeem,res.activityId,text) end
+       end
+      end
+     end
+    end
    end
   else
-   if opts.notice then opts.notice(res.message) end
+   safeCall(opts.notice,res and res.message or self:message_("other"))
   end
-  if opts.onDone then opts.onDone(ok,text,res) end
+  safeCall(opts.onDone,finalOk,text,res)
  end)
 end
 
@@ -476,7 +605,6 @@ end
 function RedeemKit.ForMeta(opts)
  opts=opts or {}
  local Meta=require("sumeru.toolkit.metakit")
- local Env=require("sumeru.toolkit.envkit")
  local remoteFetch,remoteFallback=Meta.RedeemRemote()
  local merged={}
  for k,v in pairs(opts) do merged[k]=v end

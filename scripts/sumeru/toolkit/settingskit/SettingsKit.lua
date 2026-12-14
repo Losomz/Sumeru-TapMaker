@@ -24,7 +24,7 @@ local function setText(label,text,color)
 end
 
 local function bindBtn(widget,fn,sfx,wrap)
- if not widget then return end
+ if not widget or type(widget.props)~="table" then return end
  if widget.SetDisabled then widget:SetDisabled(not fn) end
  widget.props.onClick=fn and function(_,e)
   if e then e:StopPropagation() end
@@ -37,7 +37,8 @@ end
 --  ui：UIKit 实例（用于 OpenDebug）
 --  sfx：function() 按钮点击音效（可选）
 --  wrap：function(fn) 点击包装器，如 app:Action（可选）
---  title：标题点击区控件（连点 taps=5 次、间隔 tapGap=3 秒内，管理员自动打开内置调试面板）
+--  clock：测试用单调秒表（默认 os.clock）
+--  title：标题点击区控件（管理员在 tapGap=3 秒总窗口内连点 taps=5 次自动打开内置调试面板）
 --  version：底部版本号 Label（自动填 Meta.VersionText()）
 --  toggles：{state=function() return p.settings end, items={{key="music",widget=btn},...}, on=color, off=color, onText="开", offText="关", onChange=function(key,val) end}
 --  redeem：{input=tf, button=btn, submit=function(code,done) end, idleText="兑换", busyText="兑换中…"}
@@ -49,12 +50,19 @@ function SettingsKit.Bind(opts)
  self.opts=opts
  self.taps=opts.taps or 5
  self.tapGap=opts.tapGap or 3
+ self.clock=opts.clock or os.clock
  self.tapCount=0
- self.tapAt=nil
+ self.tapStart=nil
  self.redeeming=false
  self.alive=true
  self:attach_()
  return self
+end
+
+function SettingsKit:clockNow_()
+ local ok,t=pcall(self.clock)
+ if ok and type(t)=="number" then return t end
+ return os.clock()
 end
 
 function SettingsKit:run_(fn)
@@ -65,15 +73,17 @@ function SettingsKit:clickSfx_()
  if type(self.opts.sfx)=="function" then self.opts.sfx() end
 end
 
--- 标题点击计数（也供自动化测试直接驱动）。非管理员完全静默、不响应。
+-- 标题点击计数（也供自动化测试直接驱动）：整个手势（第 1 次到第 5 次）需在 tapGap 秒内完成。非管理员完全静默、不响应。
 function SettingsKit:TapTitle()
  if not self.alive or not Meta.IsAdmin() then return false end
- local now=os.clock()
- if not self.tapAt or now-self.tapAt>self.tapGap then self.tapCount=0 end
- self.tapAt=now
+ local now=self:clockNow_()
+ if not self.tapStart or (now-self.tapStart)>self.tapGap then
+  self.tapCount=0
+  self.tapStart=now
+ end
  self.tapCount=self.tapCount+1
  if self.tapCount>=self.taps then
-  self.tapCount=0;self.tapAt=nil
+  self.tapCount=0;self.tapStart=nil
   if type(self.opts.onDebugOpen)=="function" then
    self.opts.onDebugOpen()
   elseif self.opts.ui and self.opts.ui.OpenDebug then
@@ -86,33 +96,43 @@ end
 
 function SettingsKit:submitRedeem_()
  local r=self.opts.redeem
- if not r or self.redeeming then return end
+ if not r or type(r.submit)~="function" or self.redeeming then return end
  self.redeeming=true
  if r.button then r.button:SetText(r.busyText or "兑换中…") end
- local code=r.input and r.input:GetValue() or ""
- r.submit(code,function(ok)
+ local submitted=r.input and r.input:GetValue() or ""
+ local finished=false
+ local function finish(ok)
+  if finished then return end
+  finished=true
   self.redeeming=false
   if not self.alive then return end
   if r.button then r.button:SetText(r.idleText or "兑换") end
-  if ok and r.input then r.input:SetValue("") end
- end)
+  if ok and r.input and r.input:GetValue()==submitted then r.input:SetValue("") end
+ end
+ local callOk,err=pcall(r.submit,submitted,finish)
+ if not callOk then
+  print("[SettingsKit] 兑换提交出错："..tostring(err))
+  finish(false)
+ end
 end
 
 function SettingsKit:attach_()
  local o=self.opts
  local sfx=function() self:clickSfx_() end
  local wrap=function(fn) self:run_(fn) end
- if o.title then
+ if o.title and type(o.title.props)=="table" then
+  -- 标题 5 连点不经过 0.15s 防连点锁，避免正常快速连点被吃掉；非管理员点击完全静默。
   o.title.props.onClick=function(_,e)
    if e then e:StopPropagation() end
    if not Meta.IsAdmin() then return end
-   self:run_(function() self:TapTitle() end)
+   self:TapTitle()
   end
  end
  if o.toggles and o.toggles.items then
   local tg=o.toggles
   for _,it in ipairs(tg.items) do
    bindBtn(it.widget,function()
+    if type(tg.state)~="function" then return end
     local st=tg.state()
     if type(st)~="table" then return end
     st[it.key]=not st[it.key]
@@ -124,7 +144,7 @@ function SettingsKit:attach_()
  if o.redeem and o.redeem.button then
   self.redeeming=false
   o.redeem.button:SetText(o.redeem.idleText or "兑换")
-  bindBtn(o.redeem.button,function() self:submitRedeem_() end,sfx,wrap)
+  bindBtn(o.redeem.button,type(o.redeem.submit)=="function" and function() self:submitRedeem_() end or nil,sfx,wrap)
  end
  if o.cloud and o.cloud.button then
   bindBtn(o.cloud.button,o.cloud.onSync,sfx,wrap)
@@ -133,7 +153,8 @@ function SettingsKit:attach_()
   bindBtn(o.reset.button,o.reset.onReset,sfx,wrap)
  end
  self.unsub_=Meta.OnChange(function() if self.alive then self:Refresh() end end)
- if not Meta.remoteCfg and Meta.RemoteReady() then Meta.RefreshRemoteConfig() end
+ -- 每次打开设置页都向远端强制刷新一次最新配置并重验正式服调试权限，确保撤权/总闸关闭及时生效。
+ if Meta.RemoteReady() then Meta.RefreshRemoteConfig(nil,{force=true,invalidateAuth=true}) end
  self:Refresh()
 end
 
@@ -142,7 +163,8 @@ function SettingsKit:Refresh()
  local o=self.opts
  if o.toggles and o.toggles.items then
   local tg=o.toggles
-  local st=tg.state and tg.state() or {}
+  local st=type(tg.state)=="function" and tg.state() or {}
+  if type(st)~="table" then st={} end
   local onC,offC=tg.on or DEFAULT_ON,tg.off or DEFAULT_OFF
   local onT,offT=tg.onText or "开",tg.offText or "关"
   for _,it in ipairs(tg.items) do
@@ -156,7 +178,7 @@ function SettingsKit:Refresh()
  if o.version then
   setText(o.version,Meta.VersionText(o.gameName))
  end
- if o.cloud and o.cloud.label and o.cloud.status then
+ if o.cloud and o.cloud.label and type(o.cloud.status)=="function" then
   local st=o.cloud.status() or {state="off"}
   local cols=o.cloud.colors or {}
   local normalC,mutedC,warnC=cols.normal or DEFAULT_TEXT,cols.muted or DEFAULT_MUTED,cols.warn or DEFAULT_WARN
@@ -176,13 +198,15 @@ function SettingsKit:Unbind()
  self.alive=false
  if self.unsub_ then self.unsub_();self.unsub_=nil end
  local o=self.opts
- if o.title then o.title.props.onClick=nil end
+ if o.title and type(o.title.props)=="table" then o.title.props.onClick=nil end
  if o.toggles and o.toggles.items then
-  for _,it in ipairs(o.toggles.items) do if it.widget then it.widget.props.onClick=nil end end
+  for _,it in ipairs(o.toggles.items) do
+   if it.widget and type(it.widget.props)=="table" then it.widget.props.onClick=nil end
+  end
  end
- if o.redeem and o.redeem.button then o.redeem.button.props.onClick=nil end
- if o.cloud and o.cloud.button then o.cloud.button.props.onClick=nil end
- if o.reset and o.reset.button then o.reset.button.props.onClick=nil end
+ if o.redeem and o.redeem.button and type(o.redeem.button.props)=="table" then o.redeem.button.props.onClick=nil end
+ if o.cloud and o.cloud.button and type(o.cloud.button.props)=="table" then o.cloud.button.props.onClick=nil end
+ if o.reset and o.reset.button and type(o.reset.button.props)=="table" then o.reset.button.props.onClick=nil end
 end
 
 return SettingsKit

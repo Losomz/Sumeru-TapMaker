@@ -1,7 +1,7 @@
 -- 数据后台（GameAlgo）固定上报：事件名、字段、看板都由框架定死，游戏只填少数几个值。
 -- 固定：启动（boot_*）、一关的开始和结束（level_start / level_end）、里程碑、广告曝光（ad_view，AdKit 走 gamealgo 策略时 SDK 自己报）。
 -- 游戏能填：mode、level_name 这些值；里程碑节点名；level_end 最多 3 个事先声明的额外字段。别的字段一律丢掉，不开放自定义事件。
--- SDK 用项目里官方原样的 scripts/sdk/GameAlgo.lua（2.1.5-lua 起）；没加载上、出错、网络不通，这里都只是空操作，不影响游戏。
+-- SDK 用项目里官方原样的 scripts/sdk/GameAlgo.lua（2.0.2-lua 起支持远程配置预拉与上报，2.1.5-lua 起增强里程碑去重）；没加载上、出错、网络不通，这里都只是空操作，不影响游戏。
 ---@class SumeruTelemetryKit
 local Kit={}
 
@@ -25,6 +25,24 @@ local sent={}
 ---@type table<string,boolean> 本次启动报过的 begin / ready
 local booted={}
 local seq=0
+local DEFAULT_FILE_TIMEOUT_MS=12000
+local pendingFiles={}
+local pendingFileSeq=0
+local clockFn=nil
+
+local function clockMs()
+ if type(clockFn)=="function" then
+  local ok,v=pcall(clockFn)
+  if ok and type(v)=="number" then return v end
+ end
+ return os.clock()*1000
+end
+
+local function cancelPendingFiles(reason)
+ local list={}
+ for id,entry in pairs(pendingFiles) do list[#list+1]=entry;pendingFiles[id]=nil end
+ for _,entry in ipairs(list) do entry.finish(false,nil,reason or "cancelled") end
+end
 
 local function warn(text) print("[TelemetryKit] "..text) end
 
@@ -95,8 +113,31 @@ function Kit.Ready() return ga~=nil end
 ---@param fake table?
 ---@param cfg table?
 function Kit.UseSdk(fake,cfg)
+ cancelPendingFiles("sdk reset")
  ga=fake
  configure(cfg)
+end
+
+-- 测试注入毫秒级时钟（可选，默认 os.clock()*1000）。
+function Kit.SetClock(fn) clockFn=fn end
+
+-- 推进文件拉取的独立超时保护（由 UIKit:Update → Meta.Update 自动每帧调用，也可在无界面测试里手动调用）。
+---@param dt number? 帧间隔（秒）
+function Kit.Update(dt)
+ local stepMs=math.max(0,tonumber(dt) or 0)*1000
+ local now=clockMs()
+ local expired=nil
+ for id,entry in pairs(pendingFiles) do
+  entry.elapsed=entry.elapsed+stepMs
+  if entry.elapsed>=entry.timeoutMs or now>=entry.deadline then
+   pendingFiles[id]=nil
+   expired=expired or {}
+   expired[#expired+1]=entry
+  end
+ end
+ if expired then
+  for _,entry in ipairs(expired) do entry.finish(false,nil,"config file request timed out") end
+ end
 end
 
 -- 一次尝试的 ID：同一次的 level_start / level_end 共用，每次重新开都换新的。游戏自己有稳定 ID（比如存在存档里）就用自己的。
@@ -252,14 +293,18 @@ function Kit.GetConfigFile(name)
  return nil
 end
 
--- 实时拉取最新的远程配置文件；cb(ok, content, err) 只回调一次。SDK 未就绪时同步回调失败。
+-- 实时拉取最新的远程配置文件；带独立超时兜底（默认 12 秒），cb(ok, content, err) 保证只回调一次。SDK 未就绪时同步回调失败。
 ---@param name string
 ---@param cb fun(ok:boolean,content:string?,err:string?)
-function Kit.FetchConfigFile(name,cb)
+---@param opts {timeoutMs:number?}|nil
+function Kit.FetchConfigFile(name,cb,opts)
+ Kit.Update(0)
  local called=false
+ local reqId=nil
  local function finish(ok,content,err)
   if called then return end
   called=true
+  if reqId then pendingFiles[reqId]=nil;reqId=nil end
   if type(cb)=="function" then
    local fine,cerr=pcall(cb,ok,content,err)
    if not fine then warn("FetchConfigFile 回调出错："..tostring(cerr)) end
@@ -267,6 +312,11 @@ function Kit.FetchConfigFile(name,cb)
  end
  if not ga or type(ga.FetchConfigFile)~="function" then return finish(false,nil,"GameAlgo 没就绪") end
  if type(name)~="string" or name=="" then return finish(false,nil,"文件名无效") end
+ local timeoutMs=type(opts)=="table" and tonumber(opts.timeoutMs) or DEFAULT_FILE_TIMEOUT_MS
+ if not timeoutMs or timeoutMs<=0 then timeoutMs=DEFAULT_FILE_TIMEOUT_MS end
+ pendingFileSeq=pendingFileSeq+1
+ reqId=pendingFileSeq
+ pendingFiles[reqId]={elapsed=0,timeoutMs=timeoutMs,deadline=clockMs()+timeoutMs,finish=finish}
  local ok,err=pcall(ga.FetchConfigFile,name,function(ferr,file)
   if ferr then return finish(false,nil,tostring(ferr)) end
   local content=type(file)=="table" and type(file.content)=="string" and file.content or ""

@@ -42,31 +42,46 @@ function Env.Override(dev)
  else Env.dev=dev==true;Env.source="override" end
 end
 
--- 用户 ID 统一成整数字符串（兼容浮点/整数/字符串，避免 1.2e+09 对不上号）。
+-- 用户 ID 统一成严格整数字符串（兼容整数浮点如 1272641527.0 与数字串；非整数小数如 123.6、NaN、非字符串/数字一律判非法返回空串）。
 function Env.IdKey(v)
  if v==nil then return "" end
- if type(v)=="string" then
-  v=v:match("^%s*(.-)%s*$")
-  if v:match("^%-?%d+$") then return v end
-  local n=tonumber(v);if n and v:match("^%-?[%d%.eE%+]+$") then return Env.IdKey(n) end
-  return v
- end
  if type(v)=="number" then
+  if v~=v or v==math.huge or v==-math.huge or math.floor(v)~=v then return "" end
   local i=math.tointeger(v);if i then return tostring(i) end
-  if v~=v or v==math.huge or v==-math.huge then return tostring(v) end
   return string.format("%.0f",v)
  end
- return tostring(v)
+ if type(v)=="string" then
+  v=v:match("^%s*(.-)%s*$")
+  if v=="" then return "" end
+  if v:match("^%-?%d+$") then return v end
+  local n=tonumber(v)
+  if n~=nil then
+   if n~=n or n==math.huge or n==-math.huge or math.floor(n)~=n then return "" end
+   local i=math.tointeger(n);if i then return tostring(i) end
+   return string.format("%.0f",n)
+  end
+  return v
+ end
+ return ""
 end
 
 local function listHas(list,id)
  if type(list)~="table" or id=="" then return false end
  if list[id]==true then return true end
- for _,v in ipairs(list) do if Env.IdKey(v)==id then return true end end
+ for _,v in ipairs(list) do
+  local k=Env.IdKey(v)
+  if k~="" and k==id then return true end
+ end
  return false
 end
 
 local DAY=86400
+local function daysInMonth(y,m)
+ if m==2 then return ((y%4==0 and y%100~=0) or y%400==0) and 29 or 28 end
+ if m==4 or m==6 or m==9 or m==11 then return 30 end
+ return 31
+end
+
 local function daysFromCivil(y,m,d)
  y=y-(m<=2 and 1 or 0)
  local era=math.floor(y/400)
@@ -76,17 +91,26 @@ local function daysFromCivil(y,m,d)
  return era*146097+doe-719468
 end
 
-local function parseExpire(v,tz)
- if type(v)=="number" then return v end
+-- 严格解析过期时间：支持正数秒级时间戳、真实存在的公历 YYYY-MM-DD（含 tz 时区当天 23:59:59）或 YYYY-MM-DD HH:MM:SS；
+-- 任何非法日期（如 2026-02-31、25:00:00）或畸形值一律返回 nil，由调用方按 fail-closed 拒绝。
+function Env.ParseExpire(v,tz)
+ if type(v)=="number" then
+  if v~=v or v==math.huge or v==-math.huge or v<=0 then return nil end
+  return math.floor(v)
+ end
  if type(v)~="string" then return nil end
  local s=v:match("^%s*(.-)%s*$")
  local y,m,d,H,M,S=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T%s]+(%d%d):(%d%d):(%d%d)$")
  if y then
-  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+tonumber(H)*3600+tonumber(M)*60+tonumber(S)-(tz or 8)*3600
+  y,m,d,H,M,S=tonumber(y),tonumber(m),tonumber(d),tonumber(H),tonumber(M),tonumber(S)
+  if y<1970 or y>2999 or m<1 or m>12 or d<1 or d>daysInMonth(y,m) or H>23 or M>59 or S>59 then return nil end
+  return daysFromCivil(y,m,d)*DAY+H*3600+M*60+S-(tz or 8)*3600
  end
  y,m,d=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
  if y then
-  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+DAY-(tz or 8)*3600-1
+  y,m,d=tonumber(y),tonumber(m),tonumber(d)
+  if y<1970 or y>2999 or m<1 or m>12 or d<1 or d>daysInMonth(y,m) then return nil end
+  return daysFromCivil(y,m,d)*DAY+DAY-(tz or 8)*3600-1
  end
  return nil
 end
@@ -104,38 +128,59 @@ end
 local function findUserRule(users,id)
  if type(users)~="table" or id=="" then return nil end
  if users[id]~=nil then return users[id] end
- for k,v in pairs(users) do if Env.IdKey(k)==id then return v end end
+ for k,v in pairs(users) do
+  local nk=Env.IdKey(k)
+  if nk~="" and nk==id then return v end
+ end
  return nil
 end
 
--- 管理员/调试权限双重核验（身份核验 + 状态核验，不动 Env.dev，不影响线上广告与正式数据）：
+-- 管理员/调试权限双重核验（身份核验 + 状态核验，fail-closed，不动 Env.dev，不影响线上广告与正式数据）：
 --  1. 本地开发模式（-sumeru_dev 且 Env.Has(feature)）：始终放行（"dev"），不受远端总闸锁死；
---  2. 全局状态总闸：remoteCfg.debug.enabled == false 时全服熔断，连本地白名单也一律关闭（reason="global_off"）；
---  3. 单用户双重核验：先查旧 disabledAdmins，再查 remoteCfg.debug.users[uid]（enabled 开关可随时开/关并覆盖本地白名单，支持 expire 与 flags[feature]）；
---  4. 兜底本地白名单 localAdmins（"local"）与旧 remoteCfg.admins（"remote"）。
+--  2. opts.requireRemote==true（正式服默认）：必须持有新鲜且合法的远程配置表，未拉取/超时/过期一律拒绝（"remote_unverified"）；
+--  3. 全局状态总闸：remoteCfg.debug.enabled==false 全服熔断（"global_off"），非布尔畸形值同样拒绝（"invalid_config"）；
+--  4. 单用户双重核验：先查旧 disabledAdmins，再查 remoteCfg.debug.users[uid]（表规则必须显式 enabled==true，严格校验 expire 与 flags）；
+--  5. 未命中单用户规则时，再核对本地白名单 localAdmins（"local"）与旧 remoteCfg.admins（"remote"）。
 -- 返回 ok(boolean), source("local"|"remote"|"dev"|nil), reason(string|nil), flags(table|nil)。
 function Env.CheckAccess(uid,localAdmins,remoteCfg,opts)
  opts=opts or {}
  local feature=opts.feature or "panel"
  if Env.Has(feature) then return true,"dev",nil,nil end
- local dbg=type(remoteCfg)=="table" and type(remoteCfg.debug)=="table" and remoteCfg.debug or nil
- if dbg and dbg.enabled==false then return false,nil,"global_off",nil end
+ if opts.requireRemote==true and type(remoteCfg)~="table" then
+  return false,nil,"remote_unverified",nil
+ end
+ local dbg=nil
+ if type(remoteCfg)=="table" and remoteCfg.debug~=nil then
+  if type(remoteCfg.debug)~="table" then return false,nil,"invalid_config",nil end
+  dbg=remoteCfg.debug
+  if dbg.enabled~=nil and type(dbg.enabled)~="boolean" then return false,nil,"invalid_config",nil end
+  if dbg.enabled==false then return false,nil,"global_off",nil end
+  if dbg.users~=nil and type(dbg.users)~="table" then return false,nil,"invalid_config",nil end
+ end
  local id=Env.IdKey(uid)
  if id=="" then return false,nil,"no_user",nil end
  if type(remoteCfg)=="table" and listHas(remoteCfg.disabledAdmins,id) then return false,nil,"disabled",nil end
  local rule=dbg and findUserRule(dbg.users,id)
  if rule~=nil then
   if rule==false then return false,nil,"user_off",nil end
+  if rule==true then return true,"remote",nil,nil end
   if type(rule)=="table" then
    if rule.enabled==false then return false,nil,"user_off",rule.flags end
+   if rule.enabled~=true then return false,nil,"invalid_rule",rule.flags end
    if rule.expire~=nil and rule.expire~="" then
-    local exp=parseExpire(rule.expire,opts.tz or 8)
-    if exp and serverNow(opts)>exp then return false,nil,"expired",rule.flags end
+    local exp=Env.ParseExpire(rule.expire,opts.tz or 8)
+    if not exp then return false,nil,"invalid_expire",rule.flags end
+    if serverNow(opts)>exp then return false,nil,"expired",rule.flags end
    end
-   if type(rule.flags)=="table" and rule.flags[feature]==false then return false,nil,"flag_off",rule.flags end
+   if rule.flags~=nil then
+    if type(rule.flags)~="table" then return false,nil,"invalid_rule",nil end
+    local fv=rule.flags[feature]
+    if fv~=nil and type(fv)~="boolean" then return false,nil,"invalid_rule",rule.flags end
+    if fv==false then return false,nil,"flag_off",rule.flags end
+   end
    return true,"remote",nil,rule.flags
   end
-  if rule==true then return true,"remote",nil,nil end
+  return false,nil,"invalid_rule",nil
  end
  if listHas(localAdmins,id) then return true,"local",nil,nil end
  if type(remoteCfg)=="table" and listHas(remoteCfg.admins,id) then return true,"remote",nil,nil end

@@ -40,22 +40,19 @@
 ```lua
 local RedeemKit=require("sumeru.toolkit.redeemkit")
 local C=require("game.config.Redeem")
--- 内置码领过的记在存档 p.redeemed；本地测试没有 TapTap 登录，给个固定测试 ID 才能拿 TapTap 的码试兑
--- 别按 Platform.IsDesktopPlatform() 判断：PC 正式版也是桌面，会让所有 PC 玩家共用一个测试 ID（见 EnvKit）
-local dev=require("sumeru.toolkit.envkit").IsDev()
-local kit=RedeemKit.new({clientId=C.clientId,json=cjson,codes=C.codes,redeemed=function() return app.p.redeemed end,   -- app.p：游戏的存档数据
- userId=dev and function() return RedeemKit.UserId() or "desktop-test" end or nil})
+-- 推荐一键标准接入：自动接好 Meta.RedeemRemote()、Env.IsDev() 测试账号与 cjson（完整指南见 scripts/sumeru/CDK_AND_DEBUG.md）
+local kit=RedeemKit.ForMeta({clientId=C.clientId,codes=C.codes,redeemed=function() return app.p.redeemed end})
 
 function App:Redeem(code,onDone)
- kit:Redeem(code,function(ok,res)
-  if ok then
-   local text=Redeem.Grant(self.p,res.items)   -- 游戏自己按名字发奖
-   self:Save();self:Notice("兑换成功："..text)   -- 存档，内置码的领取记录也一起存上
-  else
-   self:Notice(res.message)                     -- 已经翻成一句短话
-  end
-  if onDone then onDone(ok) end
- end)
+ local targetP,targetGen=self.p,self.saveGen
+ kit:Execute(code,{
+  guard=function() return self.p==targetP and self.saveGen==targetGen end,
+  grant=function(items) return Redeem.Grant(targetP,items) end,   -- 游戏自己按名字发奖（可返回 undo）
+  save=function() return self:Save() end,                         -- 存档失败自动回滚已领标记与物品
+  sfx=function() self:Sfx("popup") end,
+  notice=function(text,dur) self:Notice(text,dur) end,
+  onDone=function(ok) self.dirty=true;if onDone then onDone(ok) end end,
+ })
 end
 ```
 
