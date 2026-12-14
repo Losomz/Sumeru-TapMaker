@@ -9,7 +9,8 @@
 | `Meta.BaseSchema(extra)` | 提供通用存档基础字段模板（`settings`、`redeemed`、`sync`） |
 | `Meta.RemoteConfig()` / `Meta.RefreshRemoteConfig(cb)` | 统一托管 GameAlgo 远程 `redeem.json` 缓存与实时刷新 |
 | `Meta.RedeemRemote()` | 返回 `(remote, remoteFallback)` 直接传给 `RedeemKit.new` |
-| `Meta.AdminSource(uid)` / `Meta.IsAdmin(uid)` | 统一判定调试权限（远程禁用 > 本地白名单 > 远程 `admins` > 本地 `-sumeru_dev`，不动 `Env.dev`） |
+| `Meta.AdminSource(uid, opts)` / `Meta.IsAdmin(uid, opts)` / `Meta.HasFlag(feature, uid)` | 统一身份 + 状态双重核验（全局 `debug.enabled` 总闸 → 单用户 `debug.users[uid].enabled` / `expire` / `flags` → 本地白名单 → 本地 `-sumeru_dev`，不动 `Env.dev`） |
+| `Meta.RemoteSummary()` | 汇总远程总闸、公开/私发码数量与调试账号开/总数（供内置 `DebugPanel` 展示） |
 | `Meta.VersionText()` | 生成统一版本号暗号文案：普通玩家 `游戏名 · v1.0.35`，有调试权限 `游戏名 · V1.0.35` |
 
 ## 推荐接入

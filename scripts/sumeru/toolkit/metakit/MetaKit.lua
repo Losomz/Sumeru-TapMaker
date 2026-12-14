@@ -143,14 +143,45 @@ function Meta.RedeemRemote()
  return remote,fallback
 end
 
--- 调试权限判定（不动 Env.dev，不影响线上广告与正式数据）。
-function Meta.AdminSource(uid)
- return Env.AdminSource(uid~=nil and uid or RedeemKit.UserId(),Meta.admins,Meta.RemoteConfig())
+-- 调试权限双重核验（身份 + 状态，不动 Env.dev，不影响线上广告与正式数据）。
+function Meta.AdminSource(uid,opts)
+ return Env.AdminSource(uid~=nil and uid or RedeemKit.UserId(),Meta.admins,Meta.RemoteConfig(),opts)
 end
 
-function Meta.IsAdmin(uid)
- local ok=Meta.AdminSource(uid)
+function Meta.IsAdmin(uid,opts)
+ local ok=Meta.AdminSource(uid,opts)
  return ok==true
+end
+
+function Meta.HasFlag(feature,uid,opts)
+ local o={};for k,v in pairs(opts or {}) do o[k]=v end;o.feature=feature
+ return Meta.IsAdmin(uid,o)
+end
+
+-- 汇总当前远程配置状态（给调试面板展示）。
+function Meta.RemoteSummary()
+ local cfg=Meta.RemoteConfig()
+ if not cfg then return nil end
+ local function countKeys(t) local n=0;if type(t)=="table" then for _ in pairs(t) do n=n+1 end end;return n end
+ local dbg=type(cfg.debug)=="table" and cfg.debug or nil
+ local users,usersOn=0,0
+ if dbg and type(dbg.users)=="table" then
+  for _,u in pairs(dbg.users) do
+   users=users+1
+   if u==true or (type(u)=="table" and u.enabled~=false) then usersOn=usersOn+1 end
+  end
+ elseif type(cfg.admins)=="table" then
+  users=#cfg.admins;usersOn=#cfg.admins
+ end
+ local redeemOn=not (type(cfg.redeem)=="table" and cfg.redeem.enabled==false) and cfg.redeemEnabled~=false
+ return {
+  debugEnabled=not (dbg and dbg.enabled==false),
+  redeemEnabled=redeemOn,
+  pub=countKeys(cfg.codes),
+  priv=countKeys(cfg.hashes),
+  users=users,
+  usersOn=usersOn,
+ }
 end
 
 -- 统一版本号文案（暗号）：普通玩家小写 v（如「老街铁匠铺 · v1.0.35」），具备调试权限大写 V（如「老街铁匠铺 · V1.0.35」）。

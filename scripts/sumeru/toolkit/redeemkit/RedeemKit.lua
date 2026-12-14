@@ -325,11 +325,11 @@ local function allowedUids(u)
  return n>0 and set or nil
 end
 
--- 校验远程命中的条目：停用、限定账号、过期时间、本存档防重领、奖品非空（允许正负整数）。
+-- 校验远程命中的条目：状态开关（enabled=false / disabled=true）、限定账号（身份核验）、过期时间、本存档防重领、奖品非空（允许正负整数）。
 function RedeemKit:applyRemote_(entry,matchedKey,callback)
  if type(entry)~="table" then return self:fail_(callback,"invalid") end
  if entry[1]~=nil then entry={items=entry} end
- if entry.disabled==true then return self:fail_(callback,"disabled") end
+ if entry.disabled==true or entry.enabled==false then return self:fail_(callback,"disabled") end
  local uids=allowedUids(entry.uid)
  if uids then
   local uid=idKey(self.userId())
@@ -397,6 +397,10 @@ function RedeemKit:Redeem(code,callback)
     print("[RedeemKit] 远程兑换配置拉取失败："..tostring(err))
     return self:fail_(callback,"network",err)
    end
+   -- 远程兑换全局状态总闸：关闭时直接熔断，不匹配远程码
+   if (type(cfg.redeem)=="table" and cfg.redeem.enabled==false) or cfg.redeemEnabled==false then
+    return self:fail_(callback,"closed")
+   end
    local entry,matchedKey=self:findRemote_(cfg,key)
    if entry then return self:applyRemote_(entry,matchedKey,callback) end
    return self:taptap_(code,callback)
@@ -406,6 +410,61 @@ function RedeemKit:Redeem(code,callback)
   return
  end
  return self:taptap_(code,callback)
+end
+
+-- 通用奖品分发器：把 items（正数发放、负数扣减）路由给项目提供的 handlers，自动拼出给玩家看的中文摘要。
+-- handlers：{ ["钻石"]=function(n,it) ... end, ..., default=function(name,n,q,it) ... end }
+-- 命名处理函数返回非空字符串时用该文案，返回 nil/true 时按「名 ×N / 名 -N」自动拼装，返回 false 跳过；
+-- default 返回非空字符串用该文案，返回 true 自动拼装，返回 nil/false 视为不认识并打印日志跳过。
+function RedeemKit.Grant(items,handlers)
+ handlers=handlers or {}
+ local parts={}
+ local function fmt(name,n) return n>0 and (name.." ×"..n) or (name.." "..n) end
+ for _,it in ipairs(items or {}) do
+  local name=it.name~=nil and tostring(it.name) or ""
+  local raw=tonumber(it.number or it.num) or 0
+  local n=raw>=0 and math.floor(raw) or math.ceil(raw)
+  if name~="" and n~=0 then
+   local fn=handlers[name]
+   if type(fn)=="function" then
+    local res=fn(n,it)
+    if type(res)=="string" and res~="" then parts[#parts+1]=res
+    elseif res~=false then parts[#parts+1]=fmt(name,n) end
+   elseif type(handlers.default)=="function" then
+    local res=handlers.default(name,n,it.q,it)
+    if type(res)=="string" and res~="" then parts[#parts+1]=res
+    elseif res==true then parts[#parts+1]=fmt(name,n)
+    else print("[RedeemKit] 奖品名对不上，跳过："..name.." ×"..n) end
+   else
+    print("[RedeemKit] 奖品名对不上，跳过："..name.." ×"..n)
+   end
+  end
+ end
+ return #parts>0 and table.concat(parts,"、") or nil
+end
+
+-- 完整兑换闭环：校验 → 发奖（opts.grant）→ 存档（opts.save）→ 音效（opts.sfx）→ 提示（opts.notice）→ 埋点（opts.track）→ 回调（opts.onDone）。
+function RedeemKit:Execute(code,opts)
+ opts=opts or {}
+ local prefix=opts.successPrefix or "兑换成功："
+ local emptyText=opts.emptyText or "这个礼包里没有能领的东西"
+ self:Redeem(code,function(ok,res)
+  local text=nil
+  if ok then
+   text=type(opts.grant)=="function" and opts.grant(res.items,res) or nil
+   if text and text~="" then
+    if opts.save then opts.save() end
+    if opts.sfx then opts.sfx() end
+    if opts.notice then opts.notice(prefix..text,opts.duration or 2.6) end
+    if opts.track then opts.track(res.activityId,text) end
+   else
+    if opts.notice then opts.notice(emptyText) end
+   end
+  else
+   if opts.notice then opts.notice(res.message) end
+  end
+  if opts.onDone then opts.onDone(ok,text,res) end
+ end)
 end
 
 return RedeemKit

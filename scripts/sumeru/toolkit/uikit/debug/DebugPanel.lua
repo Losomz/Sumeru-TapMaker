@@ -125,12 +125,12 @@ function DebugPanel:Refresh()
  setText(self.uid,uid and tostring(uid) or "未登录",uid and COLOR_GOLD or COLOR_MUTED)
  local srcLabel=src=="local" and SRC_NAME.local_ or SRC_NAME[src] or tostring(src or "")
  setText(self.src,srcLabel)
- local cfg=Meta.RemoteConfig()
+ local sum=Meta.RemoteSummary()
  if Meta.remoteFetching then
   setText(self.remote,"刷新中…",COLOR_GOLD)
- elseif cfg then
-  local pub,priv,adm=countKeys(cfg.codes),countKeys(cfg.hashes),type(cfg.admins)=="table" and #cfg.admins or 0
-  setText(self.remote,string.format("公开 %d · 私发 %d · 管理 %d",pub,priv,adm),COLOR_TEXT)
+ elseif sum then
+  local gate=(sum.debugEnabled and "总开" or "总关").."/"..(sum.redeemEnabled and "兑开" or "兑关")
+  setText(self.remote,string.format("%s · 码 %d+%d · 号 %d/%d",gate,sum.pub,sum.priv,sum.usersOn,sum.users),COLOR_TEXT)
  else
   setText(self.remote,"未加载",COLOR_MUTED)
  end

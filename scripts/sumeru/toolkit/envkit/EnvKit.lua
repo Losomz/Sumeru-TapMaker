@@ -66,23 +66,94 @@ local function listHas(list,id)
  return false
 end
 
--- 管理员/调试面板权限判定（不动 Env.dev，避免线上白名单账号误跳过广告或改变正式数据口径）：
---  localAdmins：项目本地白名单（数组或 {[id]=true}，不要写进框架）；
---  remoteCfg：远程配置表（支持 admins 增加、disabledAdmins 远程撤销本地或远程账号）。
--- 返回 ok(boolean), source("local"|"remote"|"dev"|nil)。
-function Env.AdminSource(uid,localAdmins,remoteCfg)
- local id=Env.IdKey(uid)
- if id~="" then
-  if type(remoteCfg)=="table" and listHas(remoteCfg.disabledAdmins,id) then return false,nil end
-  if listHas(localAdmins,id) then return true,"local" end
-  if type(remoteCfg)=="table" and listHas(remoteCfg.admins,id) then return true,"remote" end
- end
- if Env.Has("panel") then return true,"dev" end
- return false,nil
+local DAY=86400
+local function daysFromCivil(y,m,d)
+ y=y-(m<=2 and 1 or 0)
+ local era=math.floor(y/400)
+ local yoe=y-era*400
+ local doy=math.floor((153*(m+(m>2 and -3 or 9))+2)/5)+d-1
+ local doe=yoe*365+math.floor(yoe/4)-math.floor(yoe/100)+doy
+ return era*146097+doe-719468
 end
 
-function Env.IsAdmin(uid,localAdmins,remoteCfg)
- local ok=Env.AdminSource(uid,localAdmins,remoteCfg)
+local function parseExpire(v,tz)
+ if type(v)=="number" then return v end
+ if type(v)~="string" then return nil end
+ local s=v:match("^%s*(.-)%s*$")
+ local y,m,d,H,M,S=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T%s]+(%d%d):(%d%d):(%d%d)$")
+ if y then
+  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+tonumber(H)*3600+tonumber(M)*60+tonumber(S)-(tz or 8)*3600
+ end
+ y,m,d=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+ if y then
+  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+DAY-(tz or 8)*3600-1
+ end
+ return nil
+end
+
+local function serverNow(opts)
+ if type(opts)=="table" and type(opts.now)=="number" then return math.floor(opts.now) end
+ if type(opts)=="table" and type(opts.now)=="function" then
+  local ok,t=pcall(opts.now);if ok and type(t)=="number" and t>0 then return math.floor(t) end
+ end
+ local ok,t=pcall(function() return common and common.get_server_time and common.get_server_time() end)
+ if ok and type(t)=="number" and t>1000000000 then return math.floor(t) end
+ return os.time()
+end
+
+local function findUserRule(users,id)
+ if type(users)~="table" or id=="" then return nil end
+ if users[id]~=nil then return users[id] end
+ for k,v in pairs(users) do if Env.IdKey(k)==id then return v end end
+ return nil
+end
+
+-- 管理员/调试权限双重核验（身份核验 + 状态核验，不动 Env.dev，不影响线上广告与正式数据）：
+--  1. 本地开发模式（-sumeru_dev 且 Env.Has(feature)）：始终放行（"dev"），不受远端总闸锁死；
+--  2. 全局状态总闸：remoteCfg.debug.enabled == false 时全服熔断，连本地白名单也一律关闭（reason="global_off"）；
+--  3. 单用户双重核验：先查旧 disabledAdmins，再查 remoteCfg.debug.users[uid]（enabled 开关可随时开/关并覆盖本地白名单，支持 expire 与 flags[feature]）；
+--  4. 兜底本地白名单 localAdmins（"local"）与旧 remoteCfg.admins（"remote"）。
+-- 返回 ok(boolean), source("local"|"remote"|"dev"|nil), reason(string|nil), flags(table|nil)。
+function Env.CheckAccess(uid,localAdmins,remoteCfg,opts)
+ opts=opts or {}
+ local feature=opts.feature or "panel"
+ if Env.Has(feature) then return true,"dev",nil,nil end
+ local dbg=type(remoteCfg)=="table" and type(remoteCfg.debug)=="table" and remoteCfg.debug or nil
+ if dbg and dbg.enabled==false then return false,nil,"global_off",nil end
+ local id=Env.IdKey(uid)
+ if id=="" then return false,nil,"no_user",nil end
+ if type(remoteCfg)=="table" and listHas(remoteCfg.disabledAdmins,id) then return false,nil,"disabled",nil end
+ local rule=dbg and findUserRule(dbg.users,id)
+ if rule~=nil then
+  if rule==false then return false,nil,"user_off",nil end
+  if type(rule)=="table" then
+   if rule.enabled==false then return false,nil,"user_off",rule.flags end
+   if rule.expire~=nil and rule.expire~="" then
+    local exp=parseExpire(rule.expire,opts.tz or 8)
+    if exp and serverNow(opts)>exp then return false,nil,"expired",rule.flags end
+   end
+   if type(rule.flags)=="table" and rule.flags[feature]==false then return false,nil,"flag_off",rule.flags end
+   return true,"remote",nil,rule.flags
+  end
+  if rule==true then return true,"remote",nil,nil end
+ end
+ if listHas(localAdmins,id) then return true,"local",nil,nil end
+ if type(remoteCfg)=="table" and listHas(remoteCfg.admins,id) then return true,"remote",nil,nil end
+ return false,nil,"not_admin",nil
+end
+
+function Env.AdminSource(uid,localAdmins,remoteCfg,opts)
+ return Env.CheckAccess(uid,localAdmins,remoteCfg,opts)
+end
+
+function Env.IsAdmin(uid,localAdmins,remoteCfg,opts)
+ local ok=Env.CheckAccess(uid,localAdmins,remoteCfg,opts)
+ return ok==true
+end
+
+function Env.HasAccess(feature,uid,localAdmins,remoteCfg,opts)
+ local o={};for k,v in pairs(opts or {}) do o[k]=v end;o.feature=feature
+ local ok=Env.CheckAccess(uid,localAdmins,remoteCfg,o)
  return ok==true
 end
 

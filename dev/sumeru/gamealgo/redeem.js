@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// GameAlgo 远程兑换码与管理员白名单管理工具（不进游戏包）。
-// 本地明文台账保存在 .gamealgo/redeem-ledger.json（.gamealgo/.gitignore 已全忽略），
-// 发布时把私发码转为 SHA-256 哈希，生成 .gamealgo/redeem.json 并调用 gamealgo config publish 推上服务器。
+// GameAlgo 远程兑换码与调试权限（身份 + 状态双重核验）管理工具，不进游戏包。
+// 本机明文台账（含 note 备注）存在 .gamealgo/redeem-ledger.json（.gamealgo/.gitignore 已全忽略）；
+// 发布时自动剥离 note 并把私发码转为 SHA-256 哈希，生成 .gamealgo/redeem.json 推上 GameAlgo 服务器。
 "use strict";
 
 const fs = require("fs");
@@ -42,9 +42,7 @@ function normalizeCode(c) {
 }
 
 function normalizeUid(u) {
- const s = String(u || "").trim();
- if (!s) return "";
- return s;
+ return String(u || "").trim();
 }
 
 function parseUids(v) {
@@ -59,12 +57,23 @@ function parseExpire(v) {
  if (v == null || v === "" || v === "none" || v === "-" || v === "forever") return null;
  const s = String(v).trim();
  if (!/^\d{4}-\d{2}-\d{2}([T\s]\d{2}:\d{2}:\d{2})?$/.test(s)) {
-  die("过期时间格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS（长期码传 none 或省略）：" + s);
+  die("过期时间格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS（长期传 none 或省略）：" + s);
  }
  return s;
 }
 
-// 解析 "神火种:10,深渊星铁:5" 或 "神火种:-2"（也支持用 x / × / * 分隔，支持可选品质 :q6）
+function parseFlagsSpec(v, base = { panel: true }) {
+ if (v == null || v === "") return base;
+ const out = { ...(base || {}) };
+ for (const part of String(v).split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)) {
+  const m = part.match(/^([a-zA-Z0-9_]+)\s*[:=]\s*(true|false|1|0|on|off)$/i);
+  if (!m) die("flags 格式不对：" + part + "（示例：panel=true,skipAds=false）");
+  out[m[1]] = /^(true|1|on)$/i.test(m[2]);
+ }
+ return out;
+}
+
+// 解析 "神火种:10,深渊星铁:5" 或 "神火种:-2"（支持可选品质 :q6）
 function parseItems(str) {
  if (!str) die("缺少 --items，例如 --items \"钻石:100,强化石:5\" 或 \"神火种:-2\"");
  const parts = String(str).split(/[,，、;；]+/).map(s => s.trim()).filter(Boolean);
@@ -92,15 +101,39 @@ function formatItems(items) {
 
 function loadLedger() {
  if (!fs.existsSync(LEDGER_PATH)) {
-  return { version: 1, fileName: REMOTE_NAME, salt: "sumeru-redeem-v1:", admins: [], disabledAdmins: [], entries: [] };
+  return {
+   version: 1,
+   fileName: REMOTE_NAME,
+   salt: "sumeru-redeem-v1:",
+   redeem: { enabled: true },
+   debug: { enabled: true, users: {} },
+   entries: [],
+  };
  }
- const raw = fs.readFileSync(LEDGER_PATH, "utf8");
- const data = JSON.parse(raw);
+ const data = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
  data.version = data.version || 1;
  data.fileName = data.fileName || REMOTE_NAME;
  data.salt = typeof data.salt === "string" ? data.salt : "sumeru-redeem-v1:";
- data.admins = Array.isArray(data.admins) ? data.admins : [];
- data.disabledAdmins = Array.isArray(data.disabledAdmins) ? data.disabledAdmins : [];
+ data.redeem = data.redeem && typeof data.redeem === "object" ? data.redeem : { enabled: true };
+ if (typeof data.redeem.enabled !== "boolean") data.redeem.enabled = true;
+ data.debug = data.debug && typeof data.debug === "object" ? data.debug : { enabled: true, users: {} };
+ if (typeof data.debug.enabled !== "boolean") data.debug.enabled = true;
+ if (!data.debug.users || typeof data.debug.users !== "object") data.debug.users = {};
+ // 兼容旧版扁平 admins / disabledAdmins 自动迁移进 debug.users
+ if (Array.isArray(data.admins)) {
+  for (const raw of data.admins) {
+   const uid = normalizeUid(raw);
+   if (uid && !data.debug.users[uid]) data.debug.users[uid] = { enabled: true, flags: { panel: true }, note: "" };
+  }
+  delete data.admins;
+ }
+ if (Array.isArray(data.disabledAdmins)) {
+  for (const raw of data.disabledAdmins) {
+   const uid = normalizeUid(raw);
+   if (uid) data.debug.users[uid] = { ...(data.debug.users[uid] || { flags: { panel: true }, note: "" }), enabled: false };
+  }
+  delete data.disabledAdmins;
+ }
  data.entries = Array.isArray(data.entries) ? data.entries : [];
  return data;
 }
@@ -110,12 +143,22 @@ function saveLedger(ledger) {
  fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + "\n", "utf8");
 }
 
+// 构造发布到 GameAlgo 的线上 JSON：剥离所有 note，私发码仅写 SHA-256 哈希。
 function buildRemote(ledger) {
+ const users = {};
+ for (const [rawUid, rule] of Object.entries(ledger.debug.users || {})) {
+  const uid = normalizeUid(rawUid);
+  if (!uid || !rule) continue;
+  const pub = { enabled: rule.enabled !== false };
+  if (rule.flags && Object.keys(rule.flags).length > 0) pub.flags = rule.flags;
+  if (rule.expire) pub.expire = rule.expire;
+  users[uid] = pub;
+ }
  const out = {
   version: ledger.version || 1,
   salt: ledger.salt || "sumeru-redeem-v1:",
-  admins: [...new Set((ledger.admins || []).map(normalizeUid).filter(Boolean))],
-  disabledAdmins: [...new Set((ledger.disabledAdmins || []).map(normalizeUid).filter(Boolean))],
+  redeem: { enabled: ledger.redeem.enabled !== false },
+  debug: { enabled: ledger.debug.enabled !== false, users },
   codes: {},
   hashes: {},
  };
@@ -125,7 +168,7 @@ function buildRemote(ledger) {
   const payload = { id: e.id || code, items: e.items };
   if (e.expire) payload.expire = e.expire;
   if (e.uid) payload.uid = e.uid;
-  if (e.disabled) payload.disabled = true;
+  if (e.disabled) payload.enabled = false;
   if (e.kind === "private") {
    out.hashes[sha256(out.salt + code)] = payload;
   } else {
@@ -154,11 +197,10 @@ function publishLedger(ledger) {
  fs.mkdirSync(GA_DIR, { recursive: true });
  fs.writeFileSync(OUT_PATH, jsonText, "utf8");
  const pubOut = runGameAlgo(["config", "publish", OUT_PATH, "--name", ledger.fileName || REMOTE_NAME, "--json"]);
- // 回读核验
  const listOut = runGameAlgo(["config", "list", "--json"]);
- console.log("[redeem] 已发布 " + (ledger.fileName || REMOTE_NAME) + "（" + bytes + " 字节，公开码 "
-  + Object.keys(remote.codes).length + "，私发哈希码 " + Object.keys(remote.hashes).length
-  + "，远程管理员 " + remote.admins.length + "）");
+ const userList = Object.values(remote.debug.users);
+ const userOn = userList.filter(u => u.enabled !== false).length;
+ console.log(`[redeem] 已发布 ${ledger.fileName || REMOTE_NAME}（${bytes} 字节，兑换总闸:${remote.redeem.enabled ? "开" : "关"}，调试总闸:${remote.debug.enabled ? "开" : "关"}，公开码 ${Object.keys(remote.codes).length}，私发哈希码 ${Object.keys(remote.hashes).length}，调试账号 ${userOn}/${userList.length}）`);
  if (pubOut) console.log(pubOut);
  try {
   const parsed = JSON.parse(listOut);
@@ -194,23 +236,46 @@ function findEntry(ledger, target) {
  return ledger.entries.find(e => e.id === raw || normalizeCode(e.id) === q || normalizeCode(e.code) === q);
 }
 
+function showAdmins(ledger) {
+ console.log("\n=== 调试权限（身份 + 状态双重核验） ===");
+ console.log("  全局总闸 debug.enabled: " + (ledger.debug.enabled ? "[开]" : "[关]（全服熔断）"));
+ const keys = Object.keys(ledger.debug.users || {});
+ if (keys.length === 0) {
+  console.log("  （无远程调试账号）");
+  return;
+ }
+ for (const uid of keys) {
+  const u = ledger.debug.users[uid];
+  const st = u.enabled !== false ? "[开]" : "[关]";
+  const fl = u.flags ? " flags:" + Object.entries(u.flags).map(([k, v]) => `${k}=${v}`).join(",") : "";
+  const exp = u.expire ? " 截止:" + u.expire : "";
+  const note = u.note ? " 备注:" + u.note : "";
+  console.log(`  ${st} ${uid}${fl}${exp}${note}`);
+ }
+}
+
 function printHelp() {
  console.log(`用法：node dev/sumeru/gamealgo/redeem.js <命令> [选项]
 
 命令：
   add       新增公开码（--code）或私发哈希码（--private [--count N]）
             选项：--items "神火种:10,深渊星铁:5"（支持负数如 "神火种:-2"）
-                  --expire YYYY-MM-DD（不填为长期码）
-                  --uid 123456[,789]（限定账号，可选）
-                  --id 自定义活动ID（可选）  --note "备注"  --publish（同时推送上线）
+                  --expire YYYY-MM-DD（不填为长期码）  --uid 123456[,789]（限定账号）
+                  --id 自定义活动ID  --note "仅本机台账可见"  --publish（立即推线上）
   edit      修改已有码（<码或id> --items / --expire <日期|none> / --uid <id|none> / --note / --publish）
   disable   停用码（<码或id> [--publish]）
   enable    恢复码（<码或id> [--publish]）
   del       删除码（<码或id> [--publish]）
-  admin     管理远程调试面板管理员：admin add|del|disable|enable|list [uid] [--publish]
-  list      列出当前台账里的长期码、短期码、私发码和远程管理员
-  publish   生成哈希版 .gamealgo/redeem.json 并推上 GameAlgo 服务器
-  pull      拉取 GameAlgo 服务器当前线上 redeem.json`);
+  global    远程兑换总闸：global on|off [--publish]
+  admin     调试权限（身份 + 状态双重核验）：
+            admin global on|off [--publish]
+            admin add <uid> [--on|--off] [--expire YYYY-MM-DD] [--flags panel=true] [--note "..."] [--publish]
+            admin on|off <uid> [--publish]    （保留身份记录，仅切换开关）
+            admin del <uid> [--publish]
+            admin list
+  list      列出台账里的长期码、短期码、私发码、总闸与调试账号
+  publish   剥离 note、生成哈希版 .gamealgo/redeem.json 并推上 GameAlgo
+  pull      拉取 GameAlgo 当前线上 redeem.json`);
 }
 
 function main() {
@@ -222,6 +287,7 @@ function main() {
  const ledger = loadLedger();
 
  if (cmd === "list") {
+  console.log("=== 远程兑换总闸 redeem.enabled: " + (ledger.redeem.enabled ? "[开]" : "[关]") + " ===");
   const pubLong = [], pubShort = [], priv = [];
   for (const e of ledger.entries) {
    if (e.kind === "private") priv.push(e);
@@ -242,9 +308,17 @@ function main() {
   show("公开长期码", pubLong);
   show("公开短期码", pubShort);
   show("私发哈希码（线上仅存 SHA-256）", priv);
-  console.log("\n=== 远程管理员名单 ===");
-  console.log("  admins:         " + (ledger.admins.length ? ledger.admins.join(", ") : "（无）"));
-  console.log("  disabledAdmins: " + (ledger.disabledAdmins.length ? ledger.disabledAdmins.join(", ") : "（无）"));
+  showAdmins(ledger);
+  return;
+ }
+
+ if (cmd === "global") {
+  const mode = pos[0];
+  if (mode !== "on" && mode !== "off") die("用法：global on|off [--publish]");
+  ledger.redeem.enabled = mode === "on";
+  saveLedger(ledger);
+  console.log("[redeem] 远程兑换总闸已设为：" + (ledger.redeem.enabled ? "开" : "关"));
+  if (flags.publish) publishLedger(ledger);
   return;
  }
 
@@ -317,27 +391,41 @@ function main() {
 
  if (cmd === "admin") {
   const sub = pos[0];
-  const uid = normalizeUid(pos[1]);
-  if (sub === "list" || !sub) {
-   console.log("admins:         " + (ledger.admins.length ? ledger.admins.join(", ") : "（无）"));
-   console.log("disabledAdmins: " + (ledger.disabledAdmins.length ? ledger.disabledAdmins.join(", ") : "（无）"));
+  if (sub === "list" || !sub) return showAdmins(ledger);
+  if (sub === "global") {
+   const mode = pos[1];
+   if (mode !== "on" && mode !== "off") die("用法：admin global on|off [--publish]");
+   ledger.debug.enabled = mode === "on";
+   saveLedger(ledger);
+   console.log("[redeem] 调试全局总闸已设为：" + (ledger.debug.enabled ? "开" : "关"));
+   if (flags.publish) publishLedger(ledger);
    return;
   }
-  if (!uid) die("用法：admin add|del|disable|enable <TapTap用户ID> [--publish]");
+  const uid = normalizeUid(pos[1]);
+  if (!uid) die("用法：admin add|on|off|del <TapTap用户ID> [--publish]");
   if (sub === "add") {
-   ledger.disabledAdmins = ledger.disabledAdmins.filter(x => x !== uid);
-   if (!ledger.admins.includes(uid)) ledger.admins.push(uid);
-   console.log("[redeem] 已加入远程管理员：" + uid);
+   const prev = ledger.debug.users[uid] || { enabled: true, flags: { panel: true }, note: "" };
+   const enabled = flags.off === true ? false : (flags.on === true ? true : prev.enabled !== false);
+   const next = {
+    enabled,
+    flags: parseFlagsSpec(flags.flags, prev.flags || { panel: true }),
+    expire: flags.expire !== undefined ? parseExpire(flags.expire) : (prev.expire || null),
+    note: typeof flags.note === "string" ? flags.note : (prev.note || ""),
+   };
+   if (!next.expire) delete next.expire;
+   ledger.debug.users[uid] = next;
+   console.log(`[redeem] 已配置调试账号 ${uid}：状态=${next.enabled ? "开" : "关"}${next.expire ? " 截止:" + next.expire : ""}`);
+  } else if (sub === "on" || sub === "enable") {
+   const prev = ledger.debug.users[uid] || { flags: { panel: true }, note: "" };
+   ledger.debug.users[uid] = { ...prev, enabled: true };
+   console.log(`[redeem] 已开启调试账号 ${uid}（保留原配置）`);
+  } else if (sub === "off" || sub === "disable") {
+   const prev = ledger.debug.users[uid] || { flags: { panel: true }, note: "" };
+   ledger.debug.users[uid] = { ...prev, enabled: false };
+   console.log(`[redeem] 已关闭调试账号 ${uid}（保留身份记录，可随时 on 恢复）`);
   } else if (sub === "del" || sub === "rm") {
-   ledger.admins = ledger.admins.filter(x => x !== uid);
-   console.log("[redeem] 已移出远程管理员：" + uid);
-  } else if (sub === "disable") {
-   ledger.admins = ledger.admins.filter(x => x !== uid);
-   if (!ledger.disabledAdmins.includes(uid)) ledger.disabledAdmins.push(uid);
-   console.log("[redeem] 已远程禁用管理员（含本地默认白名单）：" + uid);
-  } else if (sub === "enable") {
-   ledger.disabledAdmins = ledger.disabledAdmins.filter(x => x !== uid);
-   console.log("[redeem] 已解除管理员禁用：" + uid);
+   delete ledger.debug.users[uid];
+   console.log("[redeem] 已删除远程调试账号记录：" + uid);
   } else {
    die("未知 admin 子命令：" + sub);
   }
@@ -347,6 +435,7 @@ function main() {
  }
 
  if (cmd === "publish") {
+  saveLedger(ledger);
   publishLedger(ledger);
   return;
  }

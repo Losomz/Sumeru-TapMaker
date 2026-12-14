@@ -64,7 +64,8 @@ end
 | 接口 | 说明 |
 |---|---|
 | `RedeemKit.new(opts)` | `codes`：内置码 `{[码]={{name, number, q}, ...}}`，大小写不分（支持非零整数，正数发奖、负数扣减）。`remote(done)`：现拉远程配置的函数，完成调 `done(ok, jsonOrTable, err)`；`remoteFallback()`：现拉失败时回退的缓存（如 `TelemetryKit.GetConfigFile("redeem.json")`）；`hash`：可选哈希函数（默认自动用 `sdk.Sha256.hex`，同时兼容内置 `Sha1.hex`）；`serverTime`：可选服务器时间戳函数（默认优先 `common.get_server_time()`）；`tz`：过期日时区（默认 8 北京时间）。`redeemed`：返回存档里记已领码那张表的函数。`clientId` / `region` / `json` / `messages` / `simulate` 同旧版 |
-| `RedeemKit.ParseRemote(raw, json)` / `RedeemKit.IdKey(v)` | 解析远程配置 JSON 文本或表（可供 `Env.AdminSource` 复用同一份远程 JSON 里的 `admins` / `disabledAdmins`）；用户 ID 规整成整数字符串 |
+| `RedeemKit.ParseRemote(raw, json)` / `RedeemKit.IdKey(v)` | 解析远程配置 JSON 文本或表；用户 ID 规整成整数字符串 |
+| `RedeemKit.Grant(items, handlers)` / `kit:Execute(code, opts)` | 通用奖品分发器与完整兑换闭环：框架包办正负增减路由、文案拼装、存档、音效、提示、埋点，项目只需传几行本游戏物品映射 |
 | `kit:Redeem(code, callback)` | 输入只去掉空白。先查内置码（不分大小写），命中就当场发奖、把码记进 `redeemed()` 的表，`activityId` 是码本身；没命中再交给 TapTap，大小写原样提交（TapTap 随机码是小写）。成功回调 `callback(true, {activityId, items={{name, number}}})`，失败回调 `callback(false, {code, message})`。每次只回调一次 |
 | `kit:IsBusy()` | 上一个请求还没返回 |
 | `RedeemKit.UserId()` | 当前 TapTap 账号 ID，依次尝试 `GetUserId()`、`clientCloud.userId`、`lobby:GetMyUserId()`。拿不到返回 nil |
