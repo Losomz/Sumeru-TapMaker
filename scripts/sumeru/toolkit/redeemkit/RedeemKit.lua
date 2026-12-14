@@ -443,7 +443,7 @@ function RedeemKit.Grant(items,handlers)
  return #parts>0 and table.concat(parts,"、") or nil
 end
 
--- 完整兑换闭环：校验 → 发奖（opts.grant）→ 存档（opts.save）→ 音效（opts.sfx）→ 提示（opts.notice）→ 埋点（opts.track）→ 回调（opts.onDone）。
+-- 完整兑换闭环：校验 → 发奖（opts.grant）→ 存档（opts.save）→ 音效（opts.sfx）→ 提示（opts.notice）→ 埋点（默认 TelemetryKit.Redeem，传 false 关闭）→ 回调（opts.onDone）。
 function RedeemKit:Execute(code,opts)
  opts=opts or {}
  local prefix=opts.successPrefix or "兑换成功："
@@ -456,7 +456,12 @@ function RedeemKit:Execute(code,opts)
     if opts.save then opts.save() end
     if opts.sfx then opts.sfx() end
     if opts.notice then opts.notice(prefix..text,opts.duration or 2.6) end
-    if opts.track then opts.track(res.activityId,text) end
+    if type(opts.track)=="function" then
+     opts.track(res.activityId,text)
+    elseif opts.track~=false then
+     local tok,tk=pcall(require,"sumeru.toolkit.telemetrykit")
+     if tok and type(tk)=="table" and type(tk.Redeem)=="function" then tk.Redeem(res.activityId,text) end
+    end
    else
     if opts.notice then opts.notice(emptyText) end
    end
@@ -465,6 +470,23 @@ function RedeemKit:Execute(code,opts)
   end
   if opts.onDone then opts.onDone(ok,text,res) end
  end)
+end
+
+-- 一键项目标准工厂：自动接好 MetaKit 远程拉取/回退、EnvKit 开发测试账号与全局 cjson，各项目建兑换系统只需一行。
+function RedeemKit.ForMeta(opts)
+ opts=opts or {}
+ local Meta=require("sumeru.toolkit.metakit")
+ local Env=require("sumeru.toolkit.envkit")
+ local remoteFetch,remoteFallback=Meta.RedeemRemote()
+ local merged={}
+ for k,v in pairs(opts) do merged[k]=v end
+ if merged.remote==nil then merged.remote=remoteFetch end
+ if merged.remoteFallback==nil then merged.remoteFallback=remoteFallback end
+ if merged.json==nil then merged.json=globalJson() end
+ if merged.userId==nil and Env.IsDev() then
+  merged.userId=function() return RedeemKit.UserId() or "desktop-test" end
+ end
+ return RedeemKit.new(merged)
 end
 
 return RedeemKit

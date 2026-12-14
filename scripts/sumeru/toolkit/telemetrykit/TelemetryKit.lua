@@ -228,6 +228,17 @@ function Kit.AdIssue(p)
  })==true
 end
 
+-- 兑换码领取统计（_redeem）：记录活动 ID 与发放摘要，便于后台统计每个码领取次数。
+---@param activityId string?
+---@param items string?
+---@return boolean
+function Kit.Redeem(activityId,items)
+ if not ga then return false end
+ local id=tostring(activityId or "")
+ if id=="" then return false end
+ return call("TrackEvent","redeem",{activity_id=id,items=tostring(items or "")})==true
+end
+
 ---------------------------------------------------------------- 远程配置文件（GameAlgo configFiles）
 -- 读取内存里已缓存的远程配置文件文本（启动拉取或 FetchConfigFile 成功后写入）；没有返回 nil。
 ---@param name string

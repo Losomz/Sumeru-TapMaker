@@ -78,6 +78,13 @@
         "ret": { "type": "string", "desc": "宿主 ShowRewardVideoAd 返回值" },
         "msg": { "type": "string", "desc": "回调消息或错误摘要" }
       }
+    },
+    "_redeem": {
+      "desc": "兑换码领取成功（RedeemKit:Execute 自动上报，统计各活动码/补偿码领取次数）",
+      "fields": {
+        "activity_id": { "type": "string", "required": true, "desc": "兑换活动 ID（内置码或远程码的 id）" },
+        "items": { "type": "string", "desc": "发到手的奖品文字摘要" }
+      }
     }
   }
 }
