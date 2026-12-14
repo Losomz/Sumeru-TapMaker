@@ -1,15 +1,15 @@
-# RedeemKit：兑换码（游戏内置码 / TapTap 礼包）
+# RedeemKit：兑换码（内置码 / 远程配置码 / TapTap 礼包）
 
-`require("sumeru.toolkit.redeemkit")` 支持两种码，先认内置码，不在表里的再交给 TapTap：
+`require("sumeru.toolkit.redeemkit")` 支持三种码，顺序为：先认内置码 → 没命中走远程配置（如 GameAlgo `redeem.json`）→ 仍没命中再交给 TapTap：
 
-| | 游戏内置码 | TapTap 礼包「无服务器兑换」 |
-|---|---|---|
-| 码和奖品放哪 | 游戏配置里 | TapTap 后台 |
-| 谁判断领没领过 | 游戏存档，同一个存档一个码只能领一次 | TapTap，按账号每人限领、库存、过期 |
-| 加码、换奖品 | 要更新游戏 | 后台改，不用更新游戏 |
-| Maker 真机 | **能用**（不连网） | **用不了**：地址不在 Maker 网络白名单里，见「注意」 |
+| | 游戏内置码 | 远程配置码（GameAlgo `redeem.json`，推荐） | TapTap 礼包「无服务器兑换」 |
+|---|---|---|---|
+| 码和奖品放哪 | 游戏配置里 | GameAlgo 远程配置文件（`gamealgo config publish`） | TapTap 后台 |
+| 谁判断领没领过 | 游戏存档，同存档限领一次 | 游戏存档，同存档限领一次；支持 `uid` 绑人、`expire` 过期、`disabled` 停用 | TapTap，按账号限领、库存、过期 |
+| 加码、改奖品、删码 | 要更新游戏 | **不用更新游戏**，1 秒推上服务器在线生效；私发码存 SHA-256 哈希防抓包 | 后台改，不用更新游戏 |
+| Maker 真机 | **能用**（不连网） | **能用**（走已过白名单的 `game-algo-sdk.dictapis.cn`） | **用不了**：地址不在 Maker 网络白名单里，见「注意」 |
 
-**现在 Maker 游戏用内置码。** TapTap 礼包的接入代码留着：等 Maker 团队给地址加了白名单，填上 Client ID 就能用。
+**现在 Maker 游戏推荐：老码留内置码保兼容，新码全部走远程配置 `redeem.json`（管理工具见 `dev/sumeru/gamealgo/redeem.js`）。** TapTap 礼包的接入代码留着：等 Maker 团队给地址加了白名单，填上 Client ID 也能用。
 
 官方文档：developer.taptap.cn/docs/sdk/tds-gift/no-server-guide（接口）、…/tds-gift/guide（参数与错误码）。
 
@@ -63,7 +63,8 @@ end
 
 | 接口 | 说明 |
 |---|---|
-| `RedeemKit.new(opts)` | `codes`：内置码 `{[码]={{name, number, q}, ...}}`，大小写不分；`q` 可选，原样带进回调，游戏自己按品质发（拾荒日记的电脑配件补偿码）。`redeemed`：返回存档里记已领内置码那张表的函数（不给只记在内存里，重启就忘）。`clientId`：TapTap 礼包的 Client ID，空着就不连 TapTap。`region`：`cn`（默认）或 `global`，两边的礼包数据不互通。`json`：编解码器，默认全局 `cjson`。`messages`：按键覆盖提示语。`simulate=true`（桌面本地开发）：没填 `clientId` 时不连 TapTap，每个码第一次按成功回调、发 `simulateItems`（默认钻石 ×100），同一个码再兑提示「已经领过了」；填了 `clientId` 就照常请求。测试时可以注入 `http`、`userId`、`now`、`random` |
+| `RedeemKit.new(opts)` | `codes`：内置码 `{[码]={{name, number, q}, ...}}`，大小写不分（支持非零整数，正数发奖、负数扣减）。`remote(done)`：现拉远程配置的函数，完成调 `done(ok, jsonOrTable, err)`；`remoteFallback()`：现拉失败时回退的缓存（如 `TelemetryKit.GetConfigFile("redeem.json")`）；`hash`：可选哈希函数（默认自动用 `sdk.Sha256.hex`，同时兼容内置 `Sha1.hex`）；`serverTime`：可选服务器时间戳函数（默认优先 `common.get_server_time()`）；`tz`：过期日时区（默认 8 北京时间）。`redeemed`：返回存档里记已领码那张表的函数。`clientId` / `region` / `json` / `messages` / `simulate` 同旧版 |
+| `RedeemKit.ParseRemote(raw, json)` / `RedeemKit.IdKey(v)` | 解析远程配置 JSON 文本或表（可供 `Env.AdminSource` 复用同一份远程 JSON 里的 `admins` / `disabledAdmins`）；用户 ID 规整成整数字符串 |
 | `kit:Redeem(code, callback)` | 输入只去掉空白。先查内置码（不分大小写），命中就当场发奖、把码记进 `redeemed()` 的表，`activityId` 是码本身；没命中再交给 TapTap，大小写原样提交（TapTap 随机码是小写）。成功回调 `callback(true, {activityId, items={{name, number}}})`，失败回调 `callback(false, {code, message})`。每次只回调一次 |
 | `kit:IsBusy()` | 上一个请求还没返回 |
 | `RedeemKit.UserId()` | 当前 TapTap 账号 ID，依次尝试 `GetUserId()`、`clientCloud.userId`、`lobby:GetMyUserId()`。拿不到返回 nil |

@@ -62,6 +62,7 @@ SDK 自己的日志：测试环境全打；正式包只打带 fail / error / rej
 | `AttemptId(prefix)` | 生成一次尝试的 ID |
 | `UseSdk(fake,cfg)` | 测试用：换成假 SDK（记下每条上报），`cfg` 同 `Init`；传 nil 换回没初始化 |
 | `AdsReady()` / `ShowRewardVideoAd(key,cb)` / `AdId(key)` | AdKit 用，游戏不用直接调。`AdsReady` 是 AdKit 选策略时问的；`ShowRewardVideoAd` 返回值原样交回，没就绪、key 没登记返回 false 和原因 |
+| `GetConfigFile(name)` / `FetchConfigFile(name,cb)` | 远程配置文件（`gamealgo config publish`）：前者读启动预拉或上次拉取的缓存文本，后者现拉最新一份，`cb(ok, content, err)` 只回调一次（给 RedeemKit 动态兑换码、远程管理员名单等低频入口用） |
 
 ## 看板和事件词典
 

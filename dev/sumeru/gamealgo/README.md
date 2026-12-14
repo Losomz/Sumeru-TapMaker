@@ -7,6 +7,18 @@
 | `report-pack.template.json` | 固定看板。玩法页三张表：每日玩法次数（按 mode）、区间成败（按玩法）、各关成败（按 mode、level_no、level_name） |
 | `events.template.json` | 固定事件词典：`level_start`、`level_end`、`milestone`、`ad_view`、`_boot_begin`、`_boot_ready`、`_boot_fail`、`_boot_retry` |
 | `make-pack.js` | 读项目的 `dev/gamealgo/game.json`，生成 `dev/gamealgo/report-pack.json` 和 `events.yaml`（生成物，别手改） |
+| `redeem.js` | 远程兑换码与调试面板管理员名单管理工具：本机明文台账存在 `.gamealgo/redeem-ledger.json`（已 gitignore），发布时把私发码转 SHA-256 哈希，一键 `gamealgo config publish` 推上 `redeem.json` |
+
+## 远程兑换码与管理员名单（`redeem.js`）
+
+```bash
+node dev/sumeru/gamealgo/redeem.js add --code laojie036 --items "钻石:100,强化石:5" --expire 2026-12-31 --note "周末福利" --publish
+node dev/sumeru/gamealgo/redeem.js add --private --count 3 --items "神火种:10,深渊星铁:5" --note "崩溃补偿" --publish
+node dev/sumeru/gamealgo/redeem.js edit laojie036 --expire none --publish       # 短期改长期
+node dev/sumeru/gamealgo/redeem.js disable laojie036 --publish                 # 停用
+node dev/sumeru/gamealgo/redeem.js admin add 1272641527 --publish              # 远程加调试面板管理员
+node dev/sumeru/gamealgo/redeem.js list                                        # 查看全部长期/短期/私发码和管理员
+```
 
 ## 用法（项目根目录）
 

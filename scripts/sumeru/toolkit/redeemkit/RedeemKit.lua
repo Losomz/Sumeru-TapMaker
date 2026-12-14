@@ -1,8 +1,10 @@
--- 兑换码，两种来源：
+-- 兑换码，三种来源：
 -- 1. 游戏内置码：码和奖品写在游戏配置里，本地判断，领过的记进游戏存档，同一个存档一个码只能领一次。不连网，Maker 真机能用。
--- 2. TapTap 礼包「无服务器兑换」：码交给 TapTap 判断（有效、用过、每人限领、过期、库存），按返回的奖品发奖。
+-- 2. 远程配置码（如 GameAlgo 远程 JSON）：通过 opts.remote 现拉最新配置，支持公开长期/短期码（codes）、哈希防抓包私发码（hashes）、
+--    停用（disabled）、过期日期（expire，按北京时间）、绑定账号（uid）、以及正负数量增减道具；不用发版，推配置即生效。
+-- 3. TapTap 礼包「无服务器兑换」：码交给 TapTap 判断（有效、用过、每人限领、过期、库存），按返回的奖品发奖。
 --    Maker 真机会拦这个地址（不在网络白名单里，只能找 Maker 团队加），开通前只在电脑上能用。
--- 先认内置码，不在表里的再走 TapTap。
+-- 顺序：先认内置码 → 未命中走远程配置（配了 opts.remote）→ 仍未命中再走 TapTap（配了 clientId）。
 local Sha1=require("sumeru.toolkit.redeemkit.Sha1")
 
 local RedeemKit={};RedeemKit.__index=RedeemKit
@@ -10,6 +12,17 @@ local RedeemKit={};RedeemKit.__index=RedeemKit
 local HOSTS={cn="https://poster-api.xd.cn",global="https://poster-api.xd.com"}
 local PATH="/api/v1.0/cdk/game/submit-simple"
 local NONCE="abcdefghijklmnopqrstuvwxyz0123456789"
+local DAY=86400
+
+local sha256Checked,sha256Mod=false,nil
+local function defaultSha256()
+ if not sha256Checked then
+  sha256Checked=true
+  local ok,mod=pcall(require,"sdk.Sha256")
+  if ok and type(mod)=="table" and type(mod.hex)=="function" then sha256Mod=mod end
+ end
+ return sha256Mod
+end
 
 -- 给玩家看的提示，一句短话；游戏可用 opts.messages 按键覆盖。数字键是 TapTap 返回的错误码。
 RedeemKit.Messages={
@@ -18,6 +31,8 @@ RedeemKit.Messages={
  closed="兑换暂未开放",
  busy="正在兑换，稍等",
  invalid="兑换码不对",
+ disabled="这个兑换码已失效",
+ wrong_user="这个兑换码不能在当前账号使用",
  network="网络不好，稍后再试",
  other="兑换失败（%s）",
  [100001]="兑换码不对",[100016]="兑换码不对",
@@ -27,6 +42,24 @@ RedeemKit.Messages={
  -- 引擎（原生）遇到非 2xx 只给状态码、不给返回内容，只能按状态码认：实测码不存在是 451
  ["HTTP 451"]="兑换码不对",
 }
+
+-- 用户 ID 统一成整数字符串（兼容浮点/整数/字符串）。
+local function idKey(v)
+ if v==nil then return "" end
+ if type(v)=="string" then
+  v=v:match("^%s*(.-)%s*$")
+  if v:match("^%-?%d+$") then return v end
+  local n=tonumber(v);if n and v:match("^%-?[%d%.eE%+]+$") then return idKey(n) end
+  return v
+ end
+ if type(v)=="number" then
+  local i=math.tointeger(v);if i then return tostring(i) end
+  if v~=v or v==math.huge or v==-math.huge then return tostring(v) end
+  return string.format("%.0f",v)
+ end
+ return tostring(v)
+end
+RedeemKit.IdKey=idKey
 
 -- 当前 TapTap 账号的用户 ID（作为 character_id，TapTap 按它判断每人限领）；未登录、本地预览返回 nil。
 function RedeemKit.UserId()
@@ -38,7 +71,7 @@ function RedeemKit.UserId()
  for _,try in ipairs(tries) do
   local ok,v=pcall(try)
   if ok and v~=nil then
-   v=tostring(v)
+   v=idKey(v)
    if v~="" and v~="0" then return v end
   end
  end
@@ -53,11 +86,72 @@ function RedeemKit.Normalize(code) return (tostring(code or ""):gsub("%s+","")) 
 
 local function globalJson() local ok,v=pcall(function() return cjson end);return ok and v or nil end
 
+-- 解析远程配置（字符串按 JSON 解，表直接返回）；无效返回 nil。
+function RedeemKit.ParseRemote(raw,json)
+ if type(raw)=="table" then return raw end
+ if type(raw)~="string" or raw=="" then return nil end
+ local j=json or globalJson()
+ if not j or type(j.decode)~="function" then return nil end
+ local ok,t=pcall(j.decode,raw)
+ return ok and type(t)=="table" and t or nil
+end
+
+-- 公历转距 1970-01-01 的 UTC 天数（不依赖本机时区）。
+local function daysFromCivil(y,m,d)
+ y=y-(m<=2 and 1 or 0)
+ local era=math.floor(y/400)
+ local yoe=y-era*400
+ local doy=math.floor((153*(m+(m>2 and -3 or 9))+2)/5)+d-1
+ local doe=yoe*365+math.floor(yoe/4)-math.floor(yoe/100)+doy
+ return era*146097+doe-719468
+end
+
+-- 过期时间解析：数字直接按秒级时间戳；"YYYY-MM-DD" 按 tz 时区当天 23:59:59 含当天；"YYYY-MM-DD HH:MM:SS" 精确到秒。
+local function parseExpire(v,tz)
+ if type(v)=="number" then return v end
+ if type(v)~="string" then return nil end
+ local s=v:match("^%s*(.-)%s*$")
+ local y,m,d,H,M,S=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T%s]+(%d%d):(%d%d):(%d%d)$")
+ if y then
+  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+tonumber(H)*3600+tonumber(M)*60+tonumber(S)-(tz or 8)*3600
+ end
+ y,m,d=s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+ if y then
+  return daysFromCivil(tonumber(y),tonumber(m),tonumber(d))*DAY+DAY-(tz or 8)*3600-1
+ end
+ return nil
+end
+
+-- 默认服务器时间：有 Maker common.get_server_time() 且有效时优先用（防改手机时间绕过期），否则退回 now()。
+local function defaultServerTime(nowFn)
+ local ok,t=pcall(function() return common and common.get_server_time and common.get_server_time() end)
+ if ok and type(t)=="number" and t>1000000000 then return math.floor(t) end
+ return math.floor(nowFn())
+end
+
+-- 奖品表规整：允许非零整数（支持正数发放、负数扣减），保留可选品质字段 q。
+local function extractItems(list,allowNeg)
+ if type(list)~="table" then return {} end
+ if list.name~=nil then list={list} end
+ local out={}
+ for _,it in ipairs(list) do
+  if type(it)=="table" and it.name~=nil then
+   local name=tostring(it.name)
+   local raw=tonumber(it.number or it.num) or 0
+   local n=raw>=0 and math.floor(raw) or math.ceil(raw)
+   if name~="" and (allowNeg and n~=0 or n>0) then out[#out+1]={name=name,number=n,q=it.q} end
+  end
+ end
+ return out
+end
+
 -- opts：clientId（开发者中心「游戏服务 → 应用配置」）、region（cn/global，默认 cn）、
 -- json（有 encode/decode 的编解码器，默认全局 cjson）、messages（覆盖提示）；
 -- simulate=true（桌面本地开发）：没配 clientId 时不连 TapTap，每个码第一次按成功回调、发 simulateItems，
 -- 同一个码再兑提示「已经领过了」，只用来走通发奖和提示；配了 clientId 就照常请求 TapTap。
--- codes：游戏内置码 {[码]={{name,number},...}}，大小写不分；redeemed：返回存档里记已领内置码的表的函数（不给只记在内存里）。
+-- codes：游戏内置码 {[码]={{name,number},...}}，大小写不分；redeemed：返回存档里记已领内置/远程码的表的函数（不给只记在内存里）。
+-- remote：function(done) 现拉远程配置，完成调 done(ok, jsonOrTable, err)；remoteFallback：function() 拉失败时回退的缓存配置；
+-- hash：可选哈希函数（默认自动用 sdk.Sha256.hex，同时兼容内置 Sha1.hex）；serverTime：可选服务器时间戳函数；tz：过期日时区（默认 8 北京时间）。
 -- 测试注入：http（同运行时 http 的接口）、userId（函数）、now（秒级时间函数）、random（同 math.random）。
 function RedeemKit.new(opts)
  opts=opts or {}
@@ -68,6 +162,8 @@ function RedeemKit.new(opts)
  self.http=opts.http
  self.userId=opts.userId or RedeemKit.UserId
  self.now=opts.now or os.time
+ self.serverTime=opts.serverTime
+ self.tz=opts.tz or 8
  self.random=opts.random or math.random
  self.timeoutMs=opts.timeoutMs or 10000
  self.userAgent=opts.userAgent or "Mozilla/5.0"
@@ -77,6 +173,9 @@ function RedeemKit.new(opts)
  self.simulated={}
  self.codes={}
  for c,items in pairs(opts.codes or {}) do self.codes[RedeemKit.Normalize(c):lower()]=items end
+ self.remote=opts.remote
+ self.remoteFallback=opts.remoteFallback
+ self.hash=opts.hash
  self.redeemed=opts.redeemed
  self.localUsed={}
  self.busy=false
@@ -100,6 +199,14 @@ function RedeemKit:fail_(callback,key,detail)
  call(callback,false,{code=key,message=self:message_(key),detail=detail})
 end
 
+function RedeemKit:serverNow_()
+ if type(self.serverTime)=="function" then
+  local ok,t=pcall(self.serverTime)
+  if ok and type(t)=="number" and t>0 then return math.floor(t) end
+ end
+ return defaultServerTime(self.now)
+end
+
 -- 解析奖品：优先 content_obj，没有时把 content（嵌套的 JSON 字符串）再解一次。
 function RedeemKit:items_(data)
  local items=data.content_obj
@@ -107,14 +214,7 @@ function RedeemKit:items_(data)
   local ok,c=pcall(self.json.decode,tostring(data.content or ""))
   items=ok and type(c)=="table" and c or {}
  end
- if items.name~=nil then items={items} end
- local list={}
- for _,it in ipairs(items) do
-  local name=type(it)=="table" and it.name~=nil and tostring(it.name) or ""
-  local n=type(it)=="table" and math.floor(tonumber(it.number or it.num) or 0) or 0
-  if name~="" and n>0 then list[#list+1]={name=name,number=n} end
- end
- return list
+ return extractItems(items,false)
 end
 
 -- 处理 TapTap 的返回：error 为 0 才算成功。
@@ -174,23 +274,86 @@ end
 function RedeemKit:local_(key,callback)
  local used=self.redeemed and self.redeemed() or self.localUsed
  if used[key] then return self:fail_(callback,100025) end
+ local items=extractItems(self.codes[key],true)
+ if #items==0 then return self:fail_(callback,"invalid") end
  used[key]=true
- local items={}
- for i,it in ipairs(self.codes[key]) do items[i]={name=it.name,number=it.number,q=it.q} end -- q：品质（可选，游戏自己认）
  call(callback,true,{activityId=key,items=items})
 end
 
--- 兑换一个码。callback(true,{activityId,items={{name,number}}}) 或 callback(false,{code,message})，只回调一次。
--- 内置码当场发奖、不发请求；码为空、没登录、上一个还没回来、没配 clientId 时当场失败，不发请求
--- （没配 clientId 时：simulate 走本地模拟；配了内置码就提示「兑换码不对」，否则「兑换暂未开放」）。
-function RedeemKit:Redeem(code,callback)
- code=RedeemKit.Normalize(code)
- if code=="" then return self:fail_(callback,"empty") end
- local key=code:lower()
- if self.codes[key] then return self:local_(key,callback) end
+-- 在远程配置里查找码：先查明文公开码 codes（不分大小写），再查哈希私发码 hashes（支持 SHA-256 与 SHA-1）。
+function RedeemKit:findRemote_(cfg,key)
+ if type(cfg.codes)=="table" then
+  if cfg.codes[key]~=nil then return cfg.codes[key],key end
+  for k,v in pairs(cfg.codes) do
+   if RedeemKit.Normalize(k):lower()==key then return v,key end
+  end
+ end
+ if type(cfg.hashes)=="table" then
+  local salted=tostring(cfg.salt or "")..key
+  local cands={}
+  local hfn=self.hash
+  if type(hfn)=="function" then
+   local ok,h=pcall(hfn,salted)
+   if ok and type(h)=="string" and h~="" then h=h:lower();cands[#cands+1]=h;cands[#cands+1]="sha256:"..h end
+  else
+   local s256=defaultSha256()
+   if s256 then local h=s256.hex(salted):lower();cands[#cands+1]=h;cands[#cands+1]="sha256:"..h end
+  end
+  local s1=Sha1.hex(salted):lower();cands[#cands+1]=s1;cands[#cands+1]="sha1:"..s1
+  local wanted={}
+  for _,h in ipairs(cands) do
+   if cfg.hashes[h]~=nil then return cfg.hashes[h],h end
+   wanted[h]=true
+  end
+  for k,v in pairs(cfg.hashes) do
+   local lk=tostring(k):lower()
+   if wanted[lk] then return v,lk end
+  end
+ end
+ return nil,nil
+end
+
+local function allowedUids(u)
+ if u==nil then return nil end
+ local set,n={},0
+ if type(u)=="table" then
+  for _,v in ipairs(u) do local id=idKey(v);if id~="" then set[id]=true;n=n+1 end end
+  for k,v in pairs(u) do if v==true then local id=idKey(k);if id~="" then set[id]=true;n=n+1 end end end
+ else
+  local id=idKey(u);if id~="" then set[id]=true;n=n+1 end
+ end
+ return n>0 and set or nil
+end
+
+-- 校验远程命中的条目：停用、限定账号、过期时间、本存档防重领、奖品非空（允许正负整数）。
+function RedeemKit:applyRemote_(entry,matchedKey,callback)
+ if type(entry)~="table" then return self:fail_(callback,"invalid") end
+ if entry[1]~=nil then entry={items=entry} end
+ if entry.disabled==true then return self:fail_(callback,"disabled") end
+ local uids=allowedUids(entry.uid)
+ if uids then
+  local uid=idKey(self.userId())
+  if uid=="" then return self:fail_(callback,"no_user") end
+  if not uids[uid] then return self:fail_(callback,"wrong_user") end
+ end
+ if entry.expire~=nil and entry.expire~="" then
+  local exp=parseExpire(entry.expire,self.tz)
+  if exp and self:serverNow_()>exp then return self:fail_(callback,100008) end
+ end
+ local actId=tostring(entry.id or matchedKey)
+ local rid=actId:lower()
+ local used=self.redeemed and self.redeemed() or self.localUsed
+ if used[rid] then return self:fail_(callback,100025) end
+ local items=extractItems(entry.items,true)
+ if #items==0 then return self:fail_(callback,"invalid") end
+ used[rid]=true
+ call(callback,true,{activityId=actId,items=items})
+end
+
+function RedeemKit:taptap_(code,callback)
  if self.clientId=="" or not self.json then
   if self.simulate then return self:simulate_(code,callback) end
-  return self:fail_(callback,next(self.codes) and "invalid" or "closed")
+  return self:fail_(callback,(next(self.codes) or self.remote) and "invalid" or "closed")
  end
  if self.busy then return self:fail_(callback,"busy") end
  local uid=self.userId()
@@ -199,7 +362,7 @@ function RedeemKit:Redeem(code,callback)
  local chars={}
  for i=1,5 do local k=self.random(1,#NONCE);chars[i]=NONCE:sub(k,k) end
  local nonce=table.concat(chars)
- local body=self.json.encode({client_id=self.clientId,gift_code=code,character_id=uid:sub(1,50),
+ local body=self.json.encode({client_id=self.clientId,gift_code=code,character_id=tostring(uid):sub(1,50),
   nonce_str=nonce,timestamp=ts,sign=RedeemKit.Sign(ts,nonce,self.clientId)})
  self.busy=true
  local done=false
@@ -208,6 +371,41 @@ function RedeemKit:Redeem(code,callback)
   done=true
   self:finish_(callback,status,res,err)
  end)
+end
+
+-- 兑换一个码。callback(true,{activityId,items={{name,number,q}}}) 或 callback(false,{code,message})，只回调一次。
+-- 内置码当场发奖、不发请求；否则配了 remote 时先现拉远程配置核对（拉失败可走 remoteFallback 缓存）；仍未命中再交给 TapTap。
+function RedeemKit:Redeem(code,callback)
+ code=RedeemKit.Normalize(code)
+ if code=="" then return self:fail_(callback,"empty") end
+ local key=code:lower()
+ if self.codes[key] then return self:local_(key,callback) end
+ if type(self.remote)=="function" then
+  if self.busy then return self:fail_(callback,"busy") end
+  self.busy=true
+  local done=false
+  local function onRemote(ok,raw,err)
+   if done then return end
+   done=true
+   self.busy=false
+   local cfg=ok and RedeemKit.ParseRemote(raw,self.json) or nil
+   if not cfg and type(self.remoteFallback)=="function" then
+    local fok,fraw=pcall(self.remoteFallback)
+    if fok then cfg=RedeemKit.ParseRemote(fraw,self.json) end
+   end
+   if not cfg then
+    print("[RedeemKit] 远程兑换配置拉取失败："..tostring(err))
+    return self:fail_(callback,"network",err)
+   end
+   local entry,matchedKey=self:findRemote_(cfg,key)
+   if entry then return self:applyRemote_(entry,matchedKey,callback) end
+   return self:taptap_(code,callback)
+  end
+  local callOk,callErr=pcall(self.remote,onRemote)
+  if not callOk then onRemote(false,nil,tostring(callErr)) end
+  return
+ end
+ return self:taptap_(code,callback)
 end
 
 return RedeemKit

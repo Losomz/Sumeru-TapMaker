@@ -42,4 +42,48 @@ function Env.Override(dev)
  else Env.dev=dev==true;Env.source="override" end
 end
 
+-- 用户 ID 统一成整数字符串（兼容浮点/整数/字符串，避免 1.2e+09 对不上号）。
+function Env.IdKey(v)
+ if v==nil then return "" end
+ if type(v)=="string" then
+  v=v:match("^%s*(.-)%s*$")
+  if v:match("^%-?%d+$") then return v end
+  local n=tonumber(v);if n and v:match("^%-?[%d%.eE%+]+$") then return Env.IdKey(n) end
+  return v
+ end
+ if type(v)=="number" then
+  local i=math.tointeger(v);if i then return tostring(i) end
+  if v~=v or v==math.huge or v==-math.huge then return tostring(v) end
+  return string.format("%.0f",v)
+ end
+ return tostring(v)
+end
+
+local function listHas(list,id)
+ if type(list)~="table" or id=="" then return false end
+ if list[id]==true then return true end
+ for _,v in ipairs(list) do if Env.IdKey(v)==id then return true end end
+ return false
+end
+
+-- 管理员/调试面板权限判定（不动 Env.dev，避免线上白名单账号误跳过广告或改变正式数据口径）：
+--  localAdmins：项目本地白名单（数组或 {[id]=true}，不要写进框架）；
+--  remoteCfg：远程配置表（支持 admins 增加、disabledAdmins 远程撤销本地或远程账号）。
+-- 返回 ok(boolean), source("local"|"remote"|"dev"|nil)。
+function Env.AdminSource(uid,localAdmins,remoteCfg)
+ local id=Env.IdKey(uid)
+ if id~="" then
+  if type(remoteCfg)=="table" and listHas(remoteCfg.disabledAdmins,id) then return false,nil end
+  if listHas(localAdmins,id) then return true,"local" end
+  if type(remoteCfg)=="table" and listHas(remoteCfg.admins,id) then return true,"remote" end
+ end
+ if Env.Has("panel") then return true,"dev" end
+ return false,nil
+end
+
+function Env.IsAdmin(uid,localAdmins,remoteCfg)
+ local ok=Env.AdminSource(uid,localAdmins,remoteCfg)
+ return ok==true
+end
+
 return Env

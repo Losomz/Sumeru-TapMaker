@@ -223,4 +223,40 @@ function Kit.AdIssue(p)
  })==true
 end
 
+---------------------------------------------------------------- 远程配置文件（GameAlgo configFiles）
+-- 读取内存里已缓存的远程配置文件文本（启动拉取或 FetchConfigFile 成功后写入）；没有返回 nil。
+---@param name string
+---@return string?
+function Kit.GetConfigFile(name)
+ if not ga or type(name)~="string" or name=="" then return nil end
+ local ok,snap=pcall(ga.Snapshot)
+ local files=ok and type(snap)=="table" and snap.configFiles or nil
+ local file=type(files)=="table" and files[name] or nil
+ if type(file)=="table" and type(file.content)=="string" then return file.content end
+ return nil
+end
+
+-- 实时拉取最新的远程配置文件；cb(ok, content, err) 只回调一次。SDK 未就绪时同步回调失败。
+---@param name string
+---@param cb fun(ok:boolean,content:string?,err:string?)
+function Kit.FetchConfigFile(name,cb)
+ local called=false
+ local function finish(ok,content,err)
+  if called then return end
+  called=true
+  if type(cb)=="function" then
+   local fine,cerr=pcall(cb,ok,content,err)
+   if not fine then warn("FetchConfigFile 回调出错："..tostring(cerr)) end
+  end
+ end
+ if not ga or type(ga.FetchConfigFile)~="function" then return finish(false,nil,"GameAlgo 没就绪") end
+ if type(name)~="string" or name=="" then return finish(false,nil,"文件名无效") end
+ local ok,err=pcall(ga.FetchConfigFile,name,function(ferr,file)
+  if ferr then return finish(false,nil,tostring(ferr)) end
+  local content=type(file)=="table" and type(file.content)=="string" and file.content or ""
+  finish(true,content,nil)
+ end)
+ if not ok then finish(false,nil,tostring(err)) end
+end
+
 return Kit

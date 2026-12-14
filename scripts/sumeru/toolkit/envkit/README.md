@@ -47,6 +47,8 @@
 | `Env.Enable(source)` | 打开测试环境，`source` 写来源（日志里会打印） |
 | `Env.Override(dev)` | 自检用：`true` 当测试环境，`false` 当正式版，`nil` 恢复按启动参数 |
 | `Env.source` | 怎么打开的，排查用 |
+| `Env.IdKey(v)` | 用户 ID 统一成整数字符串（兼容 number/float/string） |
+| `Env.IsAdmin(uid,localAdmins,remoteCfg)` / `Env.AdminSource(...)` | 调试面板权限判定：先看 `remoteCfg.disabledAdmins`（可远程撤销），再看项目本地 `localAdmins`（`"local"`）、`remoteCfg.admins`（`"remote"`）、`Env.Has("panel")`（`"dev"`）。不改 `Env.dev`，不影响线上广告与正式数据 |
 
 框架用到的测试功能 key：
 
