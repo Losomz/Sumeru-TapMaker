@@ -24,6 +24,9 @@ const ALLOWED_LEDGER_KEYS = new Set([
  "version", "fileName", "salt", "redeem", "debug", "entries",
  "admins", "disabledAdmins", "redeemEnabled",
 ]);
+const ALLOWED_ENTRY_KEYS = new Set([
+ "id", "kind", "code", "items", "expire", "uid", "disabled", "note", "createdAt",
+]);
 const ALLOWED_FLAGS = {
  init: new Set(["force", "file"]),
  list: new Set([]),
@@ -202,15 +205,34 @@ function formatItems(items) {
  }).join("、");
 }
 
+function globMatchesLedger(pat) {
+ const clean = pat.replace(/^\/+/, "");
+ if (clean === "*" || clean === "**" || clean === "redeem-ledger.json" || clean === "**/redeem-ledger.json") return true;
+ // 仅将常见 gitignore 路径通配符转为正则；若包含字符类/转义等复杂语法，交由外层保守判定
+ if (/[\[\]\\]/.test(clean)) return null;
+ const reSrc = "^" + clean
+  .replace(/[.+^${}()|]/g, "\\$&")
+  .replace(/\*\*\//g, "(?:.*/)?")
+  .replace(/\*\*/g, ".*")
+  .replace(/\*/g, "[^/]*")
+  .replace(/\?/g, "[^/]") + "$";
+ return new RegExp(reSrc).test("redeem-ledger.json");
+}
+
 function isLedgerIgnoredBy(content) {
  let ignored = false;
  for (const rawLine of content.split(/\r?\n/)) {
   const line = rawLine.trim();
   if (!line || line.startsWith("#")) continue;
   const neg = line.startsWith("!");
-  const pat = (neg ? line.slice(1) : line).replace(/^\//, "");
-  if (pat === "*" || pat === "redeem-ledger.json" || pat === "*.json") {
-   ignored = !neg;
+  const pat = neg ? line.slice(1) : line;
+  if (!pat) continue;
+  const matched = globMatchesLedger(pat);
+  if (neg) {
+   // 反向规则若命中或无法静态确定是否命中，保守视为取消忽略，由 ensureGaIgnore 末尾补写精确文件名（幂等）
+   if (matched === true || matched === null) ignored = false;
+  } else {
+   if (matched === true) ignored = true;
   }
  }
  return ignored;
@@ -293,8 +315,19 @@ function validateEntriesAndBuild(entries, salt) {
  const parsedEntries = [];
  for (const e of entries) {
   if (!isPlainObject(e)) die("台账损坏：entries 中包含非对象项");
+  if (Object.prototype.hasOwnProperty.call(e, "enabled")) {
+   die(`台账损坏：条目 ${e.id || String(e.code || "(未知)")} 使用了线上字段 enabled，本机台账请使用布尔字段 disabled`);
+  }
+  for (const k of Object.keys(e)) {
+   if (!ALLOWED_ENTRY_KEYS.has(k)) {
+    die(`台账损坏：条目 ${e.id || String(e.code || "(未知)")} 包含未识别字段 "${k}"`);
+   }
+  }
   if (e.kind !== "public" && e.kind !== "private") {
-   die(`台账损坏：条目 ${e.id || e.code || "(未知)"} 的 kind 无效（仅允许 public 或 private）：${String(e.kind)}`);
+   die(`台账损坏：条目 ${e.id || String(e.code || "(未知)")} 的 kind 无效（仅允许 public 或 private）：${String(e.kind)}`);
+  }
+  if (typeof e.code !== "string") {
+   die(`台账损坏：条目 ${e.id || "(未知)"} 的 code 必须是非空字符串（收到 ${typeof e.code}）`);
   }
   const code = normalizeCode(e.code);
   if (!code) die("台账损坏：存在空兑换码条目");

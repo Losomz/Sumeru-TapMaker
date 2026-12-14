@@ -154,6 +154,35 @@ local function intersectUids_(curUid,incUid)
  return #out==1 and out[1] or out
 end
 
+local function listHas_(list,id)
+ if type(list)~="table" or id=="" then return false end
+ if list[id]==true then return true end
+ for _,v in ipairs(list) do
+  local k=Env.IdKey(v)
+  if k~="" and k==id then return true end
+ end
+ for k,v in pairs(list) do
+  if v==true and Env.IdKey(k)==id then return true end
+ end
+ return false
+end
+
+local function collectDeniedList_(list,outMap,outArr)
+ if type(list)~="table" then return false end
+ local added=false
+ for _,v in ipairs(list) do
+  local id=Env.IdKey(v)
+  if id~="" and not outMap[id] then outMap[id]=true;outArr[#outArr+1]=id;added=true end
+ end
+ for k,v in pairs(list) do
+  if v==true and type(k)~="number" then
+   local id=Env.IdKey(k)
+   if id~="" and not outMap[id] then outMap[id]=true;outArr[#outArr+1]=id;added=true end
+  end
+ end
+ return added
+end
+
 local function tightenEntry_(curEntry,incEntry)
  if type(incEntry)~="table" then return {enabled=false} end
  local c=curEntry
@@ -163,6 +192,10 @@ local function tightenEntry_(curEntry,incEntry)
  if inc.disabled==true or inc.enabled==false
   or (inc.disabled~=nil and type(inc.disabled)~="boolean")
   or (inc.enabled~=nil and type(inc.enabled)~="boolean") then
+  c.enabled=false
+  return c
+ end
+ if inc.items~=nil and not RedeemKit.IsActiveEntry({items=inc.items},nil,8) then
   c.enabled=false
   return c
  end
@@ -181,79 +214,135 @@ local function findNormalizedKey_(map,normKey)
 end
 
 -- 单调收紧合并（Restrictive Intersection）：只从 incoming 吸收更严格的限制（总闸关闭、单用户禁用/收紧过期/关 flag、
--- disabledAdmins 并集、单码停用/收紧过期/交集限号），绝不放宽或新增任何授权、单用户、总闸或可领码。
+-- 本地白名单新增受限规则、disabledAdmins 数组/字典并集、旧 admins 交集、单码停用/删码/清空奖品/收紧过期/交集限号），
+-- 绝不修复畸形字段以放宽权限，绝不新增或恢复任何授权、单用户、总闸或可领码。
 local function mergeRestrictions_(cur,inc)
  if type(cur)~="table" or type(inc)~="table" then return cur,false end
  local m=deepCopy_(cur)
  local tightenedDebug=false
+ -- 0. 原有畸形 debug / users 保持熔断，绝不替换为健康空表导致放宽
+ if cur.debug~=nil and type(cur.debug)~="table" then
+  m.debug={enabled=false}
+  tightenedDebug=true
+ elseif type(cur.debug)=="table" and cur.debug.users~=nil and type(cur.debug.users)~="table" then
+  m.debug.enabled=false
+  tightenedDebug=true
+ end
  -- 1. debug 总闸收紧
  if isDebugClosed_(inc) then
   if type(m.debug)~="table" then m.debug={} end
   if not isDebugClosed_(m) then tightenedDebug=true end
   m.debug.enabled=false
  end
- -- 2. disabledAdmins 并集收紧
- if type(inc.disabledAdmins)=="table" then
+ -- 2. disabledAdmins 并集收紧（同时兼容数组与 {[uid]=true} 字典格式）
+ if type(m.disabledAdmins)=="table" or type(inc.disabledAdmins)=="table" then
   local existing={}
   local list={}
-  if type(m.disabledAdmins)=="table" then
-   for _,v in ipairs(m.disabledAdmins) do
-    local id=Env.IdKey(v);if id~="" and not existing[id] then existing[id]=true;list[#list+1]=id end
-   end
-  end
-  for _,v in ipairs(inc.disabledAdmins) do
-   local id=Env.IdKey(v);if id~="" and not existing[id] then existing[id]=true;list[#list+1]=id;tightenedDebug=true end
-  end
+  collectDeniedList_(m.disabledAdmins,existing,list)
+  if collectDeniedList_(inc.disabledAdmins,existing,list) then tightenedDebug=true end
   if #list>0 then m.disabledAdmins=list end
  end
- -- 3. debug.users 单用户收紧（永不新增启用用户，永不把禁用用户改回启用）
+ -- 3. debug.users 单用户收紧（永不新增启用用户，永不把禁用/畸形用户改回启用；对本地/旧白名单账号保留新增的过期或关 flag 限制）
  local incUsers=type(inc.debug)=="table" and type(inc.debug.users)=="table" and inc.debug.users or nil
  if incUsers then
   if type(m.debug)~="table" then m.debug={enabled=not isDebugClosed_(m),users={}} end
-  if type(m.debug.users)~="table" then m.debug.users={} end
-  local curById={}
-  for k in pairs(m.debug.users) do
-   local id=Env.IdKey(k);if id~="" then curById[id]=k end
-  end
-  for rawK,incRule in pairs(incUsers) do
-   local id=Env.IdKey(rawK)
-   if id~="" then
-    local curKey=curById[id]
-    local curRule=curKey and m.debug.users[curKey] or nil
-    local incDisables=(incRule==false) or (type(incRule)~="table" and incRule~=true)
-     or (type(incRule)=="table" and incRule.enabled~=true)
-    if incDisables then
-     m.debug.users[curKey or id]={enabled=false}
-     tightenedDebug=true
-    elseif type(incRule)=="table" and curRule~=nil and curRule~=false then
-     -- 仅当现有规则原本允许时才收紧其 expire / flags，不给原本不在列表的账号授权
-     local baseRule=curRule==true and {enabled=true} or (type(curRule)=="table" and curRule or nil)
-     if baseRule and baseRule.enabled==true then
-      baseRule.expire=tighterExpire_(baseRule.expire,incRule.expire)
-      if incRule.flags~=nil then
-       if type(incRule.flags)~="table" then
-        baseRule.enabled=false
-       else
-        baseRule.flags=type(baseRule.flags)=="table" and baseRule.flags or {}
-        for fk,fv in pairs(incRule.flags) do
-         if fv==false or type(fv)~="boolean" then baseRule.flags[fk]=false end
-        end
+  if m.debug.users==nil then m.debug.users={} end
+  if type(m.debug.users)=="table" then
+   local curById={}
+   for k,v in pairs(m.debug.users) do
+    local id=Env.IdKey(k)
+    if id~="" then
+     curById[id]=k
+     -- 原有畸形规则（非布尔/非表或 flags 非法）直接固化为禁用，绝不因合并被清掉
+     if type(v)=="table" and v.flags~=nil then
+      if type(v.flags)~="table" then
+       m.debug.users[k]={enabled=false}
+      else
+       for _,fv in pairs(v.flags) do
+        if type(fv)~="boolean" then m.debug.users[k]={enabled=false};break end
        end
       end
-      m.debug.users[curKey or id]=baseRule
      end
     end
    end
-  end
-  -- 现存用户若在 incoming.debug.users 中已被移除，同样按交集收紧为禁用
-  local incById={}
-  for rawK in pairs(incUsers) do local id=Env.IdKey(rawK);if id~="" then incById[id]=true end end
-  for id,curKey in pairs(curById) do
-   if not incById[id] then
-    m.debug.users[curKey]={enabled=false}
-    tightenedDebug=true
+   for rawK,incRule in pairs(incUsers) do
+    local id=Env.IdKey(rawK)
+    if id~="" then
+     local curKey=curById[id]
+     local curRule=curKey and m.debug.users[curKey] or nil
+     local incDisables=(incRule==false) or (type(incRule)~="table" and incRule~=true)
+      or (type(incRule)=="table" and incRule.enabled~=true)
+     if incDisables then
+      m.debug.users[curKey or id]={enabled=false}
+      tightenedDebug=true
+     elseif type(incRule)=="table" then
+      if curRule~=nil and curRule~=false then
+       local baseRule=curRule==true and {enabled=true} or (type(curRule)=="table" and curRule or nil)
+       if baseRule and baseRule.enabled==true then
+        baseRule.expire=tighterExpire_(baseRule.expire,incRule.expire)
+        if incRule.flags~=nil then
+         if type(incRule.flags)~="table" then
+          baseRule.enabled=false
+         else
+          baseRule.flags=type(baseRule.flags)=="table" and baseRule.flags or {}
+          for fk,fv in pairs(incRule.flags) do
+           if fv==false or type(fv)~="boolean" then baseRule.flags[fk]=false end
+          end
+         end
+        end
+        m.debug.users[curKey or id]=baseRule
+       end
+      elseif curRule==nil and (listHas_(Meta.admins,id) or listHas_(cur.admins,id)) then
+       -- 本地白名单或旧 admins 原本放行此账号：若新快照为其增加了 expire 或关闭/非法 flag，必须落入 users 收紧
+       if incRule.flags~=nil and type(incRule.flags)~="table" then
+        m.debug.users[id]={enabled=false}
+        tightenedDebug=true
+       else
+        local restrictedFlags={}
+        local hasFlagRestrict=false
+        if type(incRule.flags)=="table" then
+         for fk,fv in pairs(incRule.flags) do
+          if fv==false or type(fv)~="boolean" then restrictedFlags[fk]=false;hasFlagRestrict=true end
+         end
+        end
+        if incRule.expire~=nil or hasFlagRestrict then
+         m.debug.users[id]={
+          enabled=true,
+          expire=incRule.expire,
+          flags=hasFlagRestrict and restrictedFlags or nil,
+         }
+         tightenedDebug=true
+        end
+       end
+      end
+     end
+    end
+   end
+   -- 现存用户若在 incoming.debug.users 中已被移除，同样按交集收紧为禁用
+   local incById={}
+   for rawK in pairs(incUsers) do local id=Env.IdKey(rawK);if id~="" then incById[id]=true end end
+   for id,curKey in pairs(curById) do
+    if not incById[id] then
+     m.debug.users[curKey]={enabled=false}
+     tightenedDebug=true
+    end
    end
   end
+ end
+ -- 3b. 旧版 admins 列表交集收紧（兼容数组与字典格式，若 incoming 移除旧成员则一并收紧）
+ if type(m.admins)=="table" and type(inc.admins)=="table" then
+  local kept,seen={},{}
+  for _,v in ipairs(m.admins) do
+   local id=Env.IdKey(v)
+   if id~="" and not seen[id] and listHas_(inc.admins,id) then seen[id]=true;kept[#kept+1]=id end
+  end
+  for k,v in pairs(m.admins) do
+   if v==true and type(k)~="number" then
+    local id=Env.IdKey(k)
+    if id~="" and not seen[id] and listHas_(inc.admins,id) then seen[id]=true;kept[#kept+1]=id end
+   end
+  end
+  m.admins=kept
  end
  -- 4. redeem 总闸收紧
  if isRedeemClosed_(inc) then
@@ -446,6 +535,7 @@ local function syncSdkSnapshot_(forRedeemFallback)
   return
  end
  local merged,tightenedDbg=mergeRestrictions_(Meta.remoteCfg,cfg)
+ if nv~=nil then maxVersion=math.max(maxVersion or 0,nv);merged.version=maxVersion end
  Meta.remoteCfg=merged
  if tightenedDbg and isDebugClosed_(merged) then authInvalidated=true end
 end
@@ -561,12 +651,13 @@ function Meta.RefreshRemoteConfig(onDone,opts)
    return
   end
   if reqSeq<appliedSeq or reqSeq<minAcceptedSeq then
-   -- 旧响应绝不放宽或授予权限，但若携带更新/同版收紧条件仍单调合并进缓存
+   -- 旧响应绝不放宽或授予权限，但若携带更新/同版收紧条件仍单调合并进缓存并推进版本下限
    local incCfg=fok and RedeemKit.ParseRemote(content,globalJson()) or nil
    if incCfg and Meta.remoteCfg then
     local nv=cfgVersion_(incCfg)
     if maxVersion==nil or nv==nil or nv>=maxVersion then
      local merged,tightenedDbg=mergeRestrictions_(Meta.remoteCfg,incCfg)
+     if nv~=nil then maxVersion=math.max(maxVersion or 0,nv);merged.version=maxVersion end
      Meta.remoteCfg=merged
      if tightenedDbg and isDebugClosed_(merged) then authInvalidated=true end
     end
@@ -622,7 +713,7 @@ function Meta.RedeemRemote()
   Meta.CheckTimeout(0)
   if not Meta.RemoteReady() then
    syncSdkSnapshot_(true)
-   if Meta.remoteCfg and not isCacheExpired_(Meta.redeemFallbackTTL) then
+   if appliedSeq>=minAcceptedSeq and Meta.remoteCfg and not isCacheExpired_(Meta.redeemFallbackTTL) then
     return done(true,Meta.remoteCfg)
    end
    if Env.IsDev() and not Meta.remoteCfg then return done(true,{codes={},hashes={}}) end
@@ -648,8 +739,8 @@ function Meta.RedeemRemote()
      if maxVersion==nil or nv==nil or nv>=maxVersion then
       if Meta.remoteCfg then
        local merged,tightenedDbg=mergeRestrictions_(Meta.remoteCfg,incCfg)
+       if nv~=nil then maxVersion=math.max(maxVersion or 0,nv);merged.version=maxVersion end
        Meta.remoteCfg=merged
-       if nv~=nil then maxVersion=math.max(maxVersion or 0,nv) end
        if tightenedDbg and isDebugClosed_(merged) then authInvalidated=true end
       elseif isRedeemClosed_(incCfg) then
        Meta.remoteCfg=incCfg
@@ -680,6 +771,8 @@ function Meta.RedeemRemote()
  local fallback=function()
   Meta.CheckTimeout(0)
   syncSdkSnapshot_(true)
+  -- 若新一轮强制重验尚未确认生效（appliedSeq < minAcceptedSeq），禁止通用失败/超时回退拿旧缓存发奖
+  if appliedSeq<minAcceptedSeq then return nil end
   if not Meta.remoteCfg then return nil end
   if isCacheExpired_(Meta.redeemFallbackTTL) then return nil end
   return Meta.remoteCfg
