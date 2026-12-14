@@ -242,7 +242,22 @@ local function mergeRestrictions_(cur,inc)
   if collectDeniedList_(inc.disabledAdmins,existing,list) then tightenedDebug=true end
   if #list>0 then m.disabledAdmins=list end
  end
- -- 3. debug.users 单用户收紧（永不新增启用用户，永不把禁用/畸形用户改回启用；对本地/旧白名单账号保留新增的过期或关 flag 限制）
+ -- 3. debug.users 单用户收紧（永不新增启用用户，永不把禁用/布尔 false/畸形用户改回启用；对本地/旧白名单账号保留新增的过期或关 flag 限制）
+ if type(inc.debug)=="table" and inc.debug.users~=nil and type(inc.debug.users)~="table" then
+  if type(m.debug)~="table" then m.debug={} end
+  m.debug.enabled=false
+  tightenedDebug=true
+ elseif type(inc.debug)=="table" and inc.debug.users==nil then
+  -- 新快照显式提供了 debug 段但省略了 users：移除/禁用原远程 users 授权（不影响本地白名单若未显式禁用）
+  if type(m.debug)=="table" and type(m.debug.users)=="table" then
+   for k,v in pairs(m.debug.users) do
+    if v==true or (type(v)=="table" and v.enabled==true) then
+     m.debug.users[k]={enabled=false}
+     tightenedDebug=true
+    end
+   end
+  end
+ end
  local incUsers=type(inc.debug)=="table" and type(inc.debug.users)=="table" and inc.debug.users or nil
  if incUsers then
   if type(m.debug)~="table" then m.debug={enabled=not isDebugClosed_(m),users={}} end
@@ -269,30 +284,34 @@ local function mergeRestrictions_(cur,inc)
     local id=Env.IdKey(rawK)
     if id~="" then
      local curKey=curById[id]
-     local curRule=curKey and m.debug.users[curKey] or nil
+     local curRule=nil
+     if curKey~=nil then curRule=m.debug.users[curKey] end
      local incDisables=(incRule==false) or (type(incRule)~="table" and incRule~=true)
       or (type(incRule)=="table" and incRule.enabled~=true)
      if incDisables then
       m.debug.users[curKey or id]={enabled=false}
       tightenedDebug=true
      elseif type(incRule)=="table" then
-      if curRule~=nil and curRule~=false then
-       local baseRule=curRule==true and {enabled=true} or (type(curRule)=="table" and curRule or nil)
-       if baseRule and baseRule.enabled==true then
-        baseRule.expire=tighterExpire_(baseRule.expire,incRule.expire)
-        if incRule.flags~=nil then
-         if type(incRule.flags)~="table" then
-          baseRule.enabled=false
-         else
-          baseRule.flags=type(baseRule.flags)=="table" and baseRule.flags or {}
-          for fk,fv in pairs(incRule.flags) do
-           if fv==false or type(fv)~="boolean" then baseRule.flags[fk]=false end
+      if curRule~=nil then
+       -- curRule==false 或 disabled/畸形时直接保持禁用，绝不进入白名单补录分支
+       if curRule~=false then
+        local baseRule=curRule==true and {enabled=true} or (type(curRule)=="table" and curRule or nil)
+        if baseRule and baseRule.enabled==true then
+         baseRule.expire=tighterExpire_(baseRule.expire,incRule.expire)
+         if incRule.flags~=nil then
+          if type(incRule.flags)~="table" then
+           baseRule.enabled=false
+          else
+           baseRule.flags=type(baseRule.flags)=="table" and baseRule.flags or {}
+           for fk,fv in pairs(incRule.flags) do
+            if fv==false or type(fv)~="boolean" then baseRule.flags[fk]=false end
+           end
           end
          end
+         m.debug.users[curKey or id]=baseRule
         end
-        m.debug.users[curKey or id]=baseRule
        end
-      elseif curRule==nil and (listHas_(Meta.admins,id) or listHas_(cur.admins,id)) then
+      elseif listHas_(Meta.admins,id) or listHas_(cur.admins,id) then
        -- 本地白名单或旧 admins 原本放行此账号：若新快照为其增加了 expire 或关闭/非法 flag，必须落入 users 收紧
        if incRule.flags~=nil and type(incRule.flags)~="table" then
         m.debug.users[id]={enabled=false}
@@ -349,22 +368,30 @@ local function mergeRestrictions_(cur,inc)
   if type(m.redeem)~="table" then m.redeem={} end
   m.redeem.enabled=false
  end
- -- 5. codes / hashes 逐项收紧（永不新增码，永不重新启用停用码；若 incoming 对应表已删除该码同样收紧为停用）
- if type(m.codes)=="table" and type(inc.codes)=="table" then
-  for ck,ce in pairs(m.codes) do
-   local nk=RedeemKit.Normalize(ck):lower()
-   local _,ie=findNormalizedKey_(inc.codes,nk)
-   if ie~=nil then m.codes[ck]=tightenEntry_(ce,ie) else m.codes[ck]={enabled=false} end
+ -- 5. codes / hashes 逐项收紧（永不新增码，永不重新启用停用码；若 incoming 对应表删除该码或字段畸形同样收紧为停用）
+ if type(m.codes)=="table" then
+  if inc.codes~=nil and type(inc.codes)~="table" then
+   for ck in pairs(m.codes) do m.codes[ck]={enabled=false} end
+  elseif type(inc.codes)=="table" then
+   for ck,ce in pairs(m.codes) do
+    local nk=RedeemKit.Normalize(ck):lower()
+    local _,ie=findNormalizedKey_(inc.codes,nk)
+    if ie~=nil then m.codes[ck]=tightenEntry_(ce,ie) else m.codes[ck]={enabled=false} end
+   end
   end
  end
- if type(m.hashes)=="table" and type(inc.hashes)=="table" then
-  for hk,he in pairs(m.hashes) do
-   local nk=tostring(hk):lower()
-   local ie=inc.hashes[hk]
-   if ie==nil then
-    for ik,iv in pairs(inc.hashes) do if tostring(ik):lower()==nk then ie=iv;break end end
+ if type(m.hashes)=="table" then
+  if inc.hashes~=nil and type(inc.hashes)~="table" then
+   for hk in pairs(m.hashes) do m.hashes[hk]={enabled=false} end
+  elseif type(inc.hashes)=="table" then
+   for hk,he in pairs(m.hashes) do
+    local nk=tostring(hk):lower()
+    local ie=inc.hashes[hk]
+    if ie==nil then
+     for ik,iv in pairs(inc.hashes) do if tostring(ik):lower()==nk then ie=iv;break end end
+    end
+    if ie~=nil then m.hashes[hk]=tightenEntry_(he,ie) else m.hashes[hk]={enabled=false} end
    end
-   if ie~=nil then m.hashes[hk]=tightenEntry_(he,ie) else m.hashes[hk]={enabled=false} end
   end
  end
  return m,tightenedDebug

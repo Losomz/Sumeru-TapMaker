@@ -205,39 +205,7 @@ function formatItems(items) {
  }).join("、");
 }
 
-function globMatchesLedger(pat) {
- const clean = pat.replace(/^\/+/, "");
- if (clean === "*" || clean === "**" || clean === "redeem-ledger.json" || clean === "**/redeem-ledger.json") return true;
- // 仅将常见 gitignore 路径通配符转为正则；若包含字符类/转义等复杂语法，交由外层保守判定
- if (/[\[\]\\]/.test(clean)) return null;
- const reSrc = "^" + clean
-  .replace(/[.+^${}()|]/g, "\\$&")
-  .replace(/\*\*\//g, "(?:.*/)?")
-  .replace(/\*\*/g, ".*")
-  .replace(/\*/g, "[^/]*")
-  .replace(/\?/g, "[^/]") + "$";
- return new RegExp(reSrc).test("redeem-ledger.json");
-}
-
-function isLedgerIgnoredBy(content) {
- let ignored = false;
- for (const rawLine of content.split(/\r?\n/)) {
-  const line = rawLine.trim();
-  if (!line || line.startsWith("#")) continue;
-  const neg = line.startsWith("!");
-  const pat = neg ? line.slice(1) : line;
-  if (!pat) continue;
-  const matched = globMatchesLedger(pat);
-  if (neg) {
-   // 反向规则若命中或无法静态确定是否命中，保守视为取消忽略，由 ensureGaIgnore 末尾补写精确文件名（幂等）
-   if (matched === true || matched === null) ignored = false;
-  } else {
-   if (matched === true) ignored = true;
-  }
- }
- return ignored;
-}
-
+// 幂等保障 .gamealgo/.gitignore 末尾以精确文件名忽略明文台账（不受通配符、反向规则、前导空格、大小写差异影响）。
 function ensureGaIgnore() {
  fs.mkdirSync(GA_DIR, { recursive: true });
  if (!fs.existsSync(GITIGNORE_PATH)) {
@@ -245,10 +213,13 @@ function ensureGaIgnore() {
   return;
  }
  const content = fs.readFileSync(GITIGNORE_PATH, "utf8");
- if (!isLedgerIgnoredBy(content)) {
-  const sep = content.endsWith("\n") || content === "" ? "" : "\n";
-  fs.writeFileSync(GITIGNORE_PATH, content + sep + "redeem-ledger.json\n", "utf8");
+ const activeLines = content.split(/\r?\n/).filter(l => !/^\s*$/.test(l) && !/^\s*#/.test(l));
+ const last = activeLines[activeLines.length - 1];
+ if (last === "redeem-ledger.json" || last === "/redeem-ledger.json" || (activeLines.length === 1 && last === "*")) {
+  return;
  }
+ const sep = content.endsWith("\n") || content === "" ? "" : "\n";
+ fs.writeFileSync(GITIGNORE_PATH, content + sep + "redeem-ledger.json\n", "utf8");
 }
 
 function createEmptyLedger(fileName) {
