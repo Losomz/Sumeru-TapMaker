@@ -86,7 +86,7 @@ function Meta.Setup(cfg)
  if cfg.remoteTTL~=nil then Meta.remoteTTL=math.max(1,tonumber(cfg.remoteTTL) or 60) end
  if cfg.redeemFallbackTTL~=nil then Meta.redeemFallbackTTL=math.max(1,tonumber(cfg.redeemFallbackTTL) or 300) end
  if cfg.remoteTimeout~=nil then Meta.remoteTimeout=math.max(1,tonumber(cfg.remoteTimeout) or 12) end
- if cfg.clock~=nil then clockFn=cfg.clock end
+ clockFn=cfg.clock
  fetchFn=cfg.fetchConfig
  getFn=cfg.getConfig
  readyFn=cfg.remoteReady
@@ -188,6 +188,7 @@ function Meta.CheckTimeout(dt)
   if activeFetch.elapsed>=activeFetch.timeoutSec or (now-activeFetch.startedAt)>=activeFetch.timeoutSec then
    local f=activeFetch
    activeFetch=nil
+   Meta.remoteFetching=false
    f.onTimeout("remote config timed out")
   end
  end
