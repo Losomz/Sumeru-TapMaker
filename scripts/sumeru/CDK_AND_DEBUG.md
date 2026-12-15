@@ -16,7 +16,7 @@ return {
  saveVersion=1,                   -- 唯一存档结构版本号（SaveKit / CloudSync / 调试面板全读它）
  saveKey="my-game.json",          -- 本地存档文件名（上线后勿改）
  cloudKey="save",                 -- 云存档 key（上线后勿改）
- admins={"你的TapTap用户ID"},      -- 项目本地默认管理员白名单（只写本项目，不写进框架）
+ admins={"你的小游戏SCE账号ID"}, -- 项目本地默认管理员白名单（用引擎 GetUserId / 设置页显示的 ID，不是 TapTap 社区主页 ID；不要写进框架）
  remoteFile="redeem.json",        -- GameAlgo 远程配置文件名
 }
 ```
@@ -122,7 +122,9 @@ end
 
 ## 第 3 步：设置页接入 `SettingsKit`（外观归游戏，逻辑归框架）
 
-项目按自己的美术规范画 `assets/game/ui/panels/settings/settings.ui.json`（顶部标题包一层可点击容器 `title-box`，底部放一行版本号 `Label`），控制器把控件交给 `SettingsKit.Bind`：
+项目按自己的美术规范画 `assets/game/ui/panels/settings/settings.ui.json`（顶部标题包一层可点击容器 `title-box`，右上角避让 TapTap 宿主胶囊；底部放版本号 `Label` 和可点击复制的玩家游戏内 ID 行 `uid-box` / `uid`），控制器把控件交给 `SettingsKit.Bind`：
+
+> **关于账号 ID 的重要说明**：TapTap 制造底层使用 SCE 小游戏账号体系，引擎 `GetUserId()` / `clientCloud.userId` 返回的**游戏内 ID**与玩家 TapTap 社区主页 ID、Maker 后台 Web 预览 ID 均不同（但同一玩家在手机与 PC 正式版互通一致）。配置 `AppMeta.admins` 或给玩家发放 `--uid` 限号补偿码时，**务必使用游戏设置页里显示的玩家游戏内 ID**（点击即可复制），不要使用 TapTap 社区/论坛里的公开 ID。
 
 ```lua
 local SettingsKit=require("sumeru.toolkit.settingskit")
@@ -131,10 +133,12 @@ function Settings:Show()
  local app=self.app
  self.kit=SettingsKit.Bind({
   ui=app.ui,
+  notice=function(text,dur) app:Notice(text,dur) end,
   sfx=function() app:Sfx("click") end,
   wrap=function(fn) app:Action(fn) end,
   title=self.titleBox,       -- 管理员 3 秒总窗口内连点 5 次弹内置调试面板；普通玩家完全静默
   version=self.ver,          -- 自动写入暗号：普通「游戏名 · v1.0.1」/ 有权限「游戏名 · V1.0.1」
+  uid={box=self.uidBox,label=self.uid}, -- 展示玩家游戏内 ID（RedeemKit.UserId），点击一键复制
   toggles={state=function() return app.p.settings end,items={{key="music",widget=self.music},{key="sfx",widget=self.sfx}},
    onChange=function() app:SyncAudio();app:Save() end},
   redeem={input=self.code,button=self.redeem,submit=function(code,done) app:Redeem(code,done) end},

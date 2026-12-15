@@ -67,8 +67,14 @@ end
 -- 请求签名：sha1(timestamp .. nonce_str .. client_id)，小写十六进制。
 function RedeemKit.Sign(timestamp,nonce,clientId) return Sha1.hex(tostring(timestamp)..nonce..clientId) end
 
--- 输入规整：只去掉所有空白，大小写原样（TapTap 随机生成的码是小写，后台定制码也可能混写）。
-function RedeemKit.Normalize(code) return (tostring(code or ""):gsub("%s+","")) end
+-- 输入规整：去掉所有空白与常见复制残留不可见字符（NBSP / 零宽空格 / BOM），大小写原样（TapTap 随机生成的码是小写，后台定制码也可能混写）。
+function RedeemKit.Normalize(code)
+ local s=tostring(code or "")
+ s=s:gsub("\194\160","")
+ s=s:gsub("\226\128[\139-\141]","")
+ s=s:gsub("\239\187\191","")
+ return (s:gsub("%s+",""))
+end
 
 local function globalJson() local ok,v=pcall(function() return cjson end);return ok and v or nil end
 
