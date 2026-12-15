@@ -138,7 +138,7 @@ function Settings:Show()
   wrap=function(fn) app:Action(fn) end,
   title=self.titleBox,       -- 管理员 3 秒总窗口内连点 5 次弹内置调试面板；普通玩家完全静默
   version=self.ver,          -- 自动写入暗号：普通「游戏名 · v1.0.1」/ 有权限「游戏名 · V1.0.1」
-  uid={box=self.uidBox,label=self.uid}, -- 展示玩家游戏内 ID（RedeemKit.UserId），点击一键复制
+  uid={label=self.uid,button=self.uidCopy,prefix="玩家 ID："}, -- 展示玩家游戏内 ID（RedeemKit.UserId），配独立复制按钮一键复制
   toggles={state=function() return app.p.settings end,items={{key="music",widget=self.music},{key="sfx",widget=self.sfx}},
    onChange=function() app:SyncAudio();app:Save() end},
   redeem={input=self.code,button=self.redeem,submit=function(code,done) app:Redeem(code,done) end},

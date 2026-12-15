@@ -284,7 +284,7 @@ function SettingsKit:Refresh()
   local cols=u.colors or {}
   if id~="" then
    local prefix=u.prefix~=nil and tostring(u.prefix) or "ID: "
-   local hint=u.hint~=nil and tostring(u.hint) or " · 点击复制"
+   local hint=u.hint~=nil and tostring(u.hint) or (u.button and "" or " · 点击复制")
    setText(u.label,prefix..id..hint,cols.normal)
   else
    setText(u.label,u.emptyText or "ID：未登录",cols.muted)

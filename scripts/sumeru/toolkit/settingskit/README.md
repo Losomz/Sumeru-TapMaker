@@ -24,7 +24,7 @@ function Settings:Show()
   wrap=function(fn) app:Action(fn) end,
   title=self.titleBox,
   version=self.ver,
-  uid={box=self.uidBox,label=self.uid},
+  uid={label=self.uid,button=self.uidCopy,prefix="玩家 ID："},
   toggles={state=function() return app.p.settings end,items={{key="music",widget=self.music},{key="sfx",widget=self.sfx}},
    onChange=function() app:SyncAudio();app:Save() end},
   redeem={input=self.code,button=self.redeem,submit=function(code,done) app:Redeem(code,done) end},
