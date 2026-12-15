@@ -25,22 +25,23 @@ local function defaultSha256()
 end
 
 -- 给玩家看的提示，一句短话；游戏可用 opts.messages 按键覆盖。数字键是 TapTap 返回的错误码。
+-- 为防撞码探测，码不存在 / 限号不符 / 已停用 / 已过期 / 已领完对外一律统一为「兑换码无效」（内部 res.code 仍保留精确原因供排查）。
 RedeemKit.Messages={
  empty="先输入兑换码",
  no_user="登录 TapTap 后才能兑换",
  closed="兑换暂未开放",
  busy="正在兑换，稍等",
- invalid="兑换码不对",
- disabled="这个兑换码已失效",
- wrong_user="这个兑换码不能在当前账号使用",
+ invalid="兑换码无效",
+ disabled="兑换码无效",
+ wrong_user="兑换码无效",
  network="网络不好，稍后再试",
  other="兑换失败（%s）",
- [100001]="兑换码不对",[100016]="兑换码不对",
+ [100001]="兑换码无效",[100016]="兑换码无效",
  [100025]="已经领过了",[100017]="已经领过了",
- [100006]="这个码领完了",[100012]="这个码领完了",
- [100008]="兑换码过期了",
+ [100006]="兑换码无效",[100012]="兑换码无效",
+ [100008]="兑换码无效",
  -- 引擎（原生）遇到非 2xx 只给状态码、不给返回内容，只能按状态码认：实测码不存在是 451
- ["HTTP 451"]="兑换码不对",
+ ["HTTP 451"]="兑换码无效",
 }
 
 local idKey=Env.IdKey
@@ -200,8 +201,8 @@ local function call(callback,ok,result)
  return true
 end
 
-function RedeemKit:fail_(callback,key,detail)
- call(callback,false,{code=key,message=self:message_(key),detail=detail})
+function RedeemKit:fail_(callback,key,detail,msgOverride)
+ call(callback,false,{code=key,message=msgOverride or self:message_(key),detail=detail})
 end
 
 -- 若调用方显式配置了 redeemed 存储提供者，读取抛错或未返回表时严禁回退内存 localUsed，直接返回 nil,false 拒绝发奖。
@@ -439,7 +440,7 @@ function RedeemKit:applyRemote_(entry,matchedKey,deferCommit,callback)
  if not uidOk then return self:fail_(callback,"invalid") end
  if uids then
   local uid=self:readUserId_()
-  if uid=="" then return self:fail_(callback,"no_user") end
+  if uid=="" then return self:fail_(callback,"no_user",nil,self:message_("invalid")) end
   if not uids[uid] then return self:fail_(callback,"wrong_user") end
  end
  if entry.expire~=nil then
